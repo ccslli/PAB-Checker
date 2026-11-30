@@ -75,6 +75,9 @@ NOTES_EXPECTED_TITLE_COL = "A"
 # Used only when a section has no "Component | Old ... | New ... | VLAN" header
 NOTES_NEW_SWITCH_OFFSET = 2      # columns right of the title column
 NOTES_VLAN_OFFSET = 3
+# Switch-list labels with no hostname beside them are empty slots of the template
+# ('Core X1-B', 'Access Switch 5'), not a closet name.
+NOTES_EMPTY_SLOT_RE = re.compile(r"^\s*(core|access|distribution|aggregation)\b|\bswitch\s*\d+\s*$", re.I)
 NOTES_SKIP_VALUES = {"", "na", "none", "tbd", "notused", "notapplicable"}
 
 # ---- Network_Diagram --------------------------------------------------------
@@ -726,6 +729,8 @@ def parse_notes_switches(g, start, end, rep):
             # name (followed by 'Old Switches').  If switches follow it directly,
             # the 'Old Switches' / 'New Switches' heading was overwritten.
             title = g.text(r, mcol)
+            if mode == "new" and NOTES_EMPTY_SLOT_RE.match(title) and len(g.row_cells(r)) == 1:
+                continue                         # an empty slot ('Core X1-B', 'Access Switch 5')
             if not title or not _hosts_follow(g, r, mcol, end):
                 mode = None                      # block finished
                 continue

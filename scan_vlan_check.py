@@ -249,6 +249,164 @@ def _com_rows(ws, max_rows, min_cols=1):
     return [list(r) for r in vals]
 
 
+# =============================================================================
+# Design file - Rack Elevations (the "Proposed Rack" side)
+# =============================================================================
+
+RACK_TAB_PREFIX = "rackelevation"           # "Rack Elevations"
+RACK_MAX_ROWS = 20000
+RACK_FIRST_ROW = 4                          # first block starts here ...
+RACK_BLOCK_ROWS = 69                        # ... and every block is this many rows
+RACK_INFO_OFFSET = 11                       # closet info row = block start + 11 (row 15, 84, ...)
+RACK_UNITS = (12, 56)                       # equipment rows = block start + 12 .. + 56 (rows 16-60)
+RACK_COLS = {                               # Proposed Rack side (BP onward)
+    "room": "BR",                           # Y:Z on the existing side
+    "type": "BV",                           # room type - MDF, IDF5, Server ...
+    "rack": "BZ",                           # R1 = rack 1, C1 = cabinet 1
+    "item": "BQ",                           # equipment, merged BQ:BZ
+    "name": "CE",                           # switch name (X1, X2 ...), merged CE:CF
+}
+
+# What each switch should be called in BQ:BZ, from the model in its hostname and
+# its role.  role: "X0", "X1", "X66" for those switches, "access" for the rest.
+# First match wins; add a line for a new model.
+RACK_SWITCH_LABELS = [
+    ("C9500",  "X1",     "Cisco C9500 (X1)"),
+    ("C9500",  None,     "Cisco C9500 (X1)"),
+    ("C9300X", "X0",     "Cisco 9300X (X0) - Meraki OS"),
+    ("C9300X", "access", "Cisco 9300X (Access) - Meraki OS"),
+    ("MS390",  "X0",     "Meraki MS390 (X0)"),
+    ("MS390",  "access", "Meraki MS390 (Access)"),
+    ("C9300L", None,     "Cisco C9300L 48 port"),
+    ("9300L",  None,     "Cisco C9300L 48 port"),
+    ("C9300",  "X66",    "Cisco C9300 48 port (X66)"),
+]
+
+# Equipment the site needs in the MDF or Server room (any rack there):
+# (name in messages, regular expression matched against BQ:BZ, how many)
+RACK_REQUIRED = [
+    ("Firewall",              r"firewall|\bFPR\s*-?\d|\bASA\b", 1),
+    ("Terminal server (TS)",  r"\(TS\)|terminal\s*server|C1100TG", 1),
+    ("Router",                r"router|\bC8300\b|\bISR\b", 1),
+]
+RACK_REQUIRED_ROOMS = ["MDF", "Server"]     # room types (BV) where they may be
+RACK_PDU_RE = r"AP9571A"                    # PDUs counted per closet (as on Wired_Equipment_List)
+
+
+def read_rack(rows):
+    """Proposed Rack blocks -> [dict(row, room, type, rack, items=[(row, item, name)])]."""
+    c = {k: core.col(v) for k, v in RACK_COLS.items()}
+
+    def cell(r, key):
+        row = rows[r - 1] if r - 1 < len(rows) else []
+        return core.clean(row[c[key] - 1]) if c[key] - 1 < len(row) else ""
+
+    blocks = []
+    for b in range(RACK_FIRST_ROW, len(rows) + 1, RACK_BLOCK_ROWS):
+        info = b + RACK_INFO_OFFSET
+        items = []
+        for r in range(b + RACK_UNITS[0], min(b + RACK_UNITS[1], len(rows)) + 1):
+            item, name = cell(r, "item"), cell(r, "name")
+            if item or name:
+                items.append((r, item, name))
+        room, typ, rack = cell(info, "room"), cell(info, "type"), cell(info, "rack")
+        if room or typ or items:
+            blocks.append({"row": b, "room": room, "type": typ, "rack": rack, "items": items})
+    return blocks
+
+
+def rack_label(host):
+    """What BQ:BZ should say for this hostname, or None when no rule covers it."""
+    model, x = core.host_model(host), core.host_x(host)
+    role = {0: "X0", 1: "X1", 66: "X66"}.get(x, "access")
+    for prefix, want_role, label in RACK_SWITCH_LABELS:
+        if model.upper().startswith(prefix.upper()) and want_role in (None, role):
+            return label
+    return None
+
+
+def check_rack(blocks, parsed, rack_tab="Rack Elevations"):
+    """Proposed Rack vs the PAB workbook: every switch (Notes, Network_Diagram,
+    Drop_List) in CE:CF with the right model in BQ:BZ; firewall / TS / router in
+    the MDF or Server room; AP9571A PDUs per closet.  -> [(level, message)]"""
+    issues = []
+    where = lambda b: "%s %s %s" % (b["type"] or "?", b["room"] or "?", b["rack"] or "?")
+
+    # ---- switches -------------------------------------------------------------
+    hosts = OrderedDict()
+    for h in (parsed.get("notes") or {}).get("new_hosts", {}):
+        hosts.setdefault(h, []).append("Notes")
+    for h in (parsed.get("diagram") or {}).get("hosts", {}):
+        hosts.setdefault(h, []).append("Network_Diagram")
+    for h in (parsed.get("drop") or {}).get("devices", {}):
+        hosts.setdefault(h, []).append("Drop_List")
+    in_rack = OrderedDict()                       # 'X5' -> [(block, row, item)]
+    for b in blocks:
+        for r, item, name in b["items"]:
+            m = re.fullmatch(r"X\s*(\d+[A-Za-z]?(?:\s*-\s*[A-Za-z])?)", name, re.I)
+            if m:
+                in_rack.setdefault("X" + re.sub(r"\s+", "", m.group(1)).upper(), []).append((b, r, item))
+    wanted = set()
+    for h, src in hosts.items():
+        xid = core.host_xid(h)
+        if xid is None:
+            continue
+        key = "X" + xid
+        wanted.add(key)
+        found = in_rack.get(key)
+        if not found:
+            issues.append(("ERROR", "%s (%s, from %s) isn't in the Proposed Rack (column %s)."
+                           % (key, h, " + ".join(src), RACK_COLS["name"])))
+            continue
+        if len(found) > 1:
+            issues.append(("ERROR", "%s is in the Proposed Rack %d times: %s."
+                           % (key, len(found), "; ".join("%s, row %d" % (where(b), r) for b, r, _ in found))))
+        label = rack_label(h)
+        b, r, item = found[0]
+        if label and core.norm(item) != core.norm(label):
+            issues.append(("ERROR", "%s (%s) - %s row %d says '%s', should be '%s'."
+                           % (key, h, where(b), r, item or "blank", label)))
+    for key, found in in_rack.items():
+        if key not in wanted:
+            b, r, item = found[0]
+            issues.append(("ERROR", "%s ('%s', %s row %d) is in the Proposed Rack but not in Notes, "
+                                    "Network_Diagram or Drop_List." % (key, item, where(b), r)))
+
+    # ---- firewall / terminal server / router ----------------------------------
+    rooms = {core.norm(t) for t in RACK_REQUIRED_ROOMS}
+    places = [b for b in blocks if any(core.norm(b["type"]).startswith(t) for t in rooms)]
+    for name, pattern, count in RACK_REQUIRED:
+        rx = re.compile(pattern, re.I)
+        hits = [(b, r, item) for b in places for r, item, _ in b["items"] if rx.search(item)]
+        if len(hits) < count:
+            issues.append(("ERROR", "%s: %d found in the %s room racks, %d needed."
+                           % (name, len(hits), " / ".join(RACK_REQUIRED_ROOMS), count)))
+        elif len(hits) > count:
+            issues.append(("WARN", "%s: %d found (%s), %d expected."
+                           % (name, len(hits), "; ".join("%s row %d: %s" % (where(b), r, i) for b, r, i in hits),
+                              count)))
+
+    # ---- PDUs per closet (same rule as Wired_Equipment_List) -------------------
+    locs = (parsed.get("notes") or {}).get("locs") or {}
+    pdu = re.compile(RACK_PDU_RE, re.I)
+    for name, L in locs.items():
+        if L["type"] == "OTHER":
+            continue
+        mine = [b for b in blocks if core.norm(b["type"]) == core.norm(name)
+                or (not b["type"] and b["room"].upper() in L["rooms"])]
+        n_acc = sum(1 for s in L["switches"] if core.is_access(s))
+        exp = core.expected_pdus(L["type"], n_acc)
+        got = sum(1 for b in mine for _, item, _ in b["items"] if pdu.search(item))
+        if not mine:
+            issues.append(("ERROR", "%s has no rack in the Proposed Rack (no block with %s in column %s)."
+                           % (name, name, RACK_COLS["type"])))
+        elif got != exp:
+            issues.append(("ERROR", "PDUs in %s: expected **%d** (%d access switches), found **%d** (%s)."
+                           % (name, exp, n_acc, got, "; ".join("%s: %d" % (where(b), sum(
+                               1 for _, item, _ in b["items"] if pdu.search(item))) for b in mine))))
+    return issues
+
+
 def read_design_file(path):
     """The design file's Drop List Draft and Network Summary tabs.
     -> ({"dld": rows, "summary": rows or None, "summary_name": tab name}, where it was read).
@@ -256,26 +414,32 @@ def read_design_file(path):
     def pick(names):
         dld = next((n for n in names if core.norm(n) == core.norm(DLD_SHEET)), None)
         summ = next((n for n in names if core.norm(n).startswith(SUMMARY_TAB_PREFIX)), None)
+        rack = next((n for n in names if core.norm(n).startswith(RACK_TAB_PREFIX)), None)
         if dld is None:
             raise ValueError("No '%s' tab in %s." % (DLD_SHEET, os.path.basename(path)))
-        return dld, summ
+        return dld, summ, rack
 
     wb = _open_in_excel(path)
     if wb is not None:
         sheets = {w.Name: w for w in wb.Worksheets}
-        dld, summ = pick(list(sheets))
+        dld, summ, rack = pick(list(sheets))
         out = {"dld": _com_rows(sheets[dld], DLD_MAX_ROWS, core.col(DLD_COLS["patched"])),
-               "summary": _com_rows(sheets[summ], 5000) if summ else None, "summary_name": summ}
+               "summary": _com_rows(sheets[summ], 5000) if summ else None, "summary_name": summ,
+               "rack": _com_rows(sheets[rack], RACK_MAX_ROWS, core.col(RACK_COLS["name"]) + 1) if rack else None,
+               "rack_name": rack}
         return out, "the copy open in Excel"
     if path.lower().endswith(".xls"):
         raise ValueError("Old .xls files can't be read - save it as .xlsx / .xlsm first.")
     from openpyxl import load_workbook
     wb = load_workbook(path, read_only=True, data_only=True)
     try:
-        dld, summ = pick(wb.sheetnames)
+        dld, summ, rack = pick(wb.sheetnames)
         out = {"dld": [list(r) for r in wb[dld].iter_rows(values_only=True)],
                "summary": [list(r) for r in wb[summ].iter_rows(values_only=True)] if summ else None,
-               "summary_name": summ}
+               "summary_name": summ,
+               "rack": [list(r) for r in wb[rack].iter_rows(max_row=RACK_MAX_ROWS, max_col=core.col(RACK_COLS["name"]) + 1,
+                                                          values_only=True)] if rack else None,
+               "rack_name": rack}
         return out, "the saved file"
     finally:
         wb.close()

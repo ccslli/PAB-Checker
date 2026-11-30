@@ -1045,12 +1045,13 @@ class ScanVlanDialog(QDialog):
             QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, "QA Check", "The scan file couldn't be read.\n\n%s" % exc)
             return
-        dld, index, summary = None, None, None
+        dld, index, summary, rack = None, None, None, None
         if design:
             try:
                 tabs, source = self.svc.read_design_file(design)
                 rows = tabs["dld"]
                 summary = self._compare_summary(tabs)
+                rack = self._check_rack(tabs)
                 index = self.svc.design_index(rows)
                 last = max((d["row"] for v in index.values() for d in v), default=0)
                 dld = (design, "%s (%d rows read, last switch / port on row %d)" % (source, len(rows), last),
@@ -1059,7 +1060,7 @@ class ScanVlanDialog(QDialog):
                 dld = (design, None, 0, [("ERROR", "The design file couldn't be read: %s" % exc, None)])
         groups, other = self.svc.check(ports, notes, every, index)
         QApplication.restoreOverrideCursor()
-        self.show_results(path, fmt, info, groups, other, dld, index, summary)
+        self.show_results(path, fmt, info, groups, other, dld, index, summary, rack)
 
     def _compare_summary(self, tabs):
         """(tab name, issues) for the design file's Network Summary vs the checked
@@ -1074,7 +1075,15 @@ class ScanVlanDialog(QDialog):
             return (name, [("WARN", "The workbook's Notes tab wasn't read, so %s wasn't compared." % name)])
         return (name, self.svc.compare_summary(grid.rows, notes["start"], notes["end"], tabs["summary"], name))
 
-    def show_results(self, path, fmt, info, groups, other, dld=None, index=None, summary=None):
+    def _check_rack(self, tabs):
+        """(tab name, issues) for the design file's Rack Elevations (Proposed Rack)."""
+        name = tabs.get("rack_name")
+        if not name:
+            return ("Rack Elevations", [("WARN", "The design file has no 'Rack Elevations' tab.")])
+        parsed = getattr(self.win.report, "parsed", None) or {}
+        return (name, self.svc.check_rack(self.svc.read_rack(tabs["rack"]), parsed, name))
+
+    def show_results(self, path, fmt, info, groups, other, dld=None, index=None, summary=None, rack=None):
         svc, row = self.svc, CheckerWindow._row
         html_parts, text = [], []
 
@@ -1085,7 +1094,7 @@ class ScanVlanDialog(QDialog):
 
         def line(level, msg):
             html_parts.append(row(level, msg))
-            text.append(("[%s] " % level if level in ("ERROR", "WARN") else "") + msg)
+            text.append(("[%s] " % level if level in ("ERROR", "WARN") else "") + core.Report.plain(msg))
 
         bad = sum(1 for g in groups if not g["ok"])
         head("%s  (%s)" % (os.path.basename(path), svc.FORMATS[fmt]["title"]))
@@ -1120,6 +1129,15 @@ class ScanVlanDialog(QDialog):
             line("WARN", "VLAN %s: %d active port(s) - not one of the expected VLANs." % (v, len(ps)))
             for p in ps:
                 line("NOTE", "    %s%s" % (svc.port_text(p), svc.design_note(p, index)))
+
+        if rack:
+            rname, issues = rack
+            head("%s - Proposed Rack" % rname)
+            if not issues:
+                line("OK", "Every switch is in the Proposed Rack with the right model, the firewall, terminal "
+                           "server and router are there, and each closet has the right number of PDUs.")
+            for level, msg in issues:
+                line(level, msg)
 
         if summary:
             sname, issues = summary
