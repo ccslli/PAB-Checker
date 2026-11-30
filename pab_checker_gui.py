@@ -1045,10 +1045,12 @@ class ScanVlanDialog(QDialog):
             QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, "QA Check", "The scan file couldn't be read.\n\n%s" % exc)
             return
-        dld, index = None, None
+        dld, index, summary = None, None, None
         if design:
             try:
-                rows, source = self.svc.read_design(design)
+                tabs, source = self.svc.read_design_file(design)
+                rows = tabs["dld"]
+                summary = self._compare_summary(tabs)
                 index = self.svc.design_index(rows)
                 last = max((d["row"] for v in index.values() for d in v), default=0)
                 dld = (design, "%s (%d rows read, last switch / port on row %d)" % (source, len(rows), last),
@@ -1057,9 +1059,22 @@ class ScanVlanDialog(QDialog):
                 dld = (design, None, 0, [("ERROR", "The design file couldn't be read: %s" % exc, None)])
         groups, other = self.svc.check(ports, notes, every, index)
         QApplication.restoreOverrideCursor()
-        self.show_results(path, fmt, info, groups, other, dld, index)
+        self.show_results(path, fmt, info, groups, other, dld, index, summary)
 
-    def show_results(self, path, fmt, info, groups, other, dld=None, index=None):
+    def _compare_summary(self, tabs):
+        """(tab name, issues) for the design file's Network Summary vs the checked
+        workbook's Notes, or None when there's nothing to compare."""
+        name = tabs.get("summary_name")
+        if not name:
+            return ("Network Summary", [("WARN", "The design file has no 'Network Summary' tab.")])
+        rep = self.win.report
+        parsed = getattr(rep, "parsed", None) or {}
+        notes, grid = parsed.get("notes") or {}, parsed.get("notes_grid")
+        if grid is None or not notes.get("start"):
+            return (name, [("WARN", "The workbook's Notes tab wasn't read, so %s wasn't compared." % name)])
+        return (name, self.svc.compare_summary(grid.rows, notes["start"], notes["end"], tabs["summary"], name))
+
+    def show_results(self, path, fmt, info, groups, other, dld=None, index=None, summary=None):
         svc, row = self.svc, CheckerWindow._row
         html_parts, text = [], []
 
@@ -1105,6 +1120,14 @@ class ScanVlanDialog(QDialog):
             line("WARN", "VLAN %s: %d active port(s) - not one of the expected VLANs." % (v, len(ps)))
             for p in ps:
                 line("NOTE", "    %s%s" % (svc.port_text(p), svc.design_note(p, index)))
+
+        if summary:
+            sname, issues = summary
+            head("%s vs Notes" % sname)
+            if not issues:
+                line("OK", "%s matches the latest Design Notes in %s." % (sname, self.win.checked_name))
+            for level, msg in issues:
+                line(level, msg)
 
         if dld:
             dpath, source, n, issues = dld

@@ -2763,6 +2763,7 @@ def check_workbook_report(wb, progress=None, fix_wireless=None):
         progress("Comparing the tabs")
     rep, parsed = run_checks(grids)
     rep.parsed = parsed                  # kept for the restricted tools (Notes VLAN counts)
+    rep.parsed["notes_grid"] = grids.get("notes")
     if fix_lines is not None:
         rep.footer.append((WDATA_FIX_TITLE, fix_lines))
     return rep

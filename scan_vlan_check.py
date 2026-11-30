@@ -225,39 +225,105 @@ def _open_in_excel(path):
     return None
 
 
-def read_design(path):
-    """Drop List Draft rows (from the header row down) -> (rows, where it was read).
-    A 'very hidden' tab is read as it is - nothing is unhidden and no macro runs."""
+# The design file's copy of the Notes (a tab whose name starts "Network Summary",
+# e.g. "Network Summary (DOE)") - compared with the PAB workbook's Notes.
+SUMMARY_TAB_PREFIX = "networksummary"
+
+
+def _com_rows(ws, max_rows, min_cols=1):
+    """Every row of a worksheet open in Excel, hidden rows included."""
+    # Excel's search for the last cell skips rows that are hidden (grouped / filtered
+    # sections such as the abandoned ports) on a protected tab, so the used
+    # area decides how far down to read
+    last_r, last_c = core._last_cell(ws)
+    try:
+        ur = ws.UsedRange
+        last_r = max(last_r, min(ur.Row + ur.Rows.Count - 1, max_rows))
+        last_c = max(last_c, min(ur.Column + ur.Columns.Count - 1, 100))
+    except Exception:
+        pass
+    last_r, last_c = max(last_r, 1), max(last_c, min_cols)
+    vals = ws.Range(ws.Cells(1, 1), ws.Cells(last_r, last_c)).Value
+    if not isinstance(vals, tuple):
+        vals = ((vals,),)
+    return [list(r) for r in vals]
+
+
+def read_design_file(path):
+    """The design file's Drop List Draft and Network Summary tabs.
+    -> ({"dld": rows, "summary": rows or None, "summary_name": tab name}, where it was read).
+    'Very hidden' tabs are read as they are - nothing is unhidden and no macro runs."""
+    def pick(names):
+        dld = next((n for n in names if core.norm(n) == core.norm(DLD_SHEET)), None)
+        summ = next((n for n in names if core.norm(n).startswith(SUMMARY_TAB_PREFIX)), None)
+        if dld is None:
+            raise ValueError("No '%s' tab in %s." % (DLD_SHEET, os.path.basename(path)))
+        return dld, summ
+
     wb = _open_in_excel(path)
     if wb is not None:
-        ws = next((w for w in wb.Worksheets if core.norm(w.Name) == core.norm(DLD_SHEET)), None)
-        if ws is None:
-            raise ValueError("No '%s' tab in %s." % (DLD_SHEET, os.path.basename(path)))
-        # Excel's search for the last cell skips rows that are hidden (grouped / filtered
-        # sections such as the abandoned ports) on a protected tab, so the used
-        # area decides how far down to read
-        last_r, last_c = core._last_cell(ws)
-        try:
-            ur = ws.UsedRange
-            last_r = max(last_r, min(ur.Row + ur.Rows.Count - 1, DLD_MAX_ROWS))
-            last_c = max(last_c, min(ur.Column + ur.Columns.Count - 1, 100))
-        except Exception:
-            pass
-        last_c = max(last_c, core.col(DLD_COLS["patched"]))
-        vals = ws.Range(ws.Cells(1, 1), ws.Cells(max(last_r, DLD_HEADER_ROW), last_c)).Value
-        return [list(r) for r in vals], "the copy open in Excel"
+        sheets = {w.Name: w for w in wb.Worksheets}
+        dld, summ = pick(list(sheets))
+        out = {"dld": _com_rows(sheets[dld], DLD_MAX_ROWS, core.col(DLD_COLS["patched"])),
+               "summary": _com_rows(sheets[summ], 5000) if summ else None, "summary_name": summ}
+        return out, "the copy open in Excel"
     if path.lower().endswith(".xls"):
         raise ValueError("Old .xls files can't be read - save it as .xlsx / .xlsm first.")
     from openpyxl import load_workbook
     wb = load_workbook(path, read_only=True, data_only=True)
     try:
-        name = next((n for n in wb.sheetnames if core.norm(n) == core.norm(DLD_SHEET)), None)
-        if name is None:
-            raise ValueError("No '%s' tab in %s." % (DLD_SHEET, os.path.basename(path)))
-        last = core.col(DLD_COLS["patched"])
-        return [list(r) for r in wb[name].iter_rows(values_only=True)], "the saved file"
+        dld, summ = pick(wb.sheetnames)
+        out = {"dld": [list(r) for r in wb[dld].iter_rows(values_only=True)],
+               "summary": [list(r) for r in wb[summ].iter_rows(values_only=True)] if summ else None,
+               "summary_name": summ}
+        return out, "the saved file"
     finally:
         wb.close()
+
+
+def read_design(path):
+    """Drop List Draft rows -> (rows, where it was read)."""
+    tabs, source = read_design_file(path)
+    return tabs["dld"], source
+
+
+def _note_rows(rows, start, end):
+    """[(row number, [cell texts])] for rows start..end with at least two filled
+    cells (lone headings / empty placeholders like 'Access Switch 5' are skipped)."""
+    out = []
+    for r in range(start, min(end, len(rows)) + 1):
+        cells = [core.clean(v) for v in rows[r - 1]]
+        cells = [c for c in cells if c]
+        if len(cells) >= 2:
+            out.append((r, cells))
+    return out
+
+
+def compare_summary(notes_rows, notes_start, notes_end, summary_rows, summary_name="Network Summary"):
+    """The PAB workbook's latest Design Notes vs the design file's Network Summary,
+    line by line.  -> [(level, message)]"""
+    import difflib
+    g = core.Grid(summary_name, summary_rows)
+    s_start, s_end, _ = core.find_latest_design_notes(g, core.Report())
+    a = _note_rows(notes_rows, notes_start, notes_end)
+    b = _note_rows(g.rows, s_start, s_end)
+    key = lambda cells: "|".join(core.norm(c) for c in cells)
+    show = lambda cells: " | ".join(cells)
+    sm = difflib.SequenceMatcher(None, [key(c) for _, c in a], [key(c) for _, c in b], autojunk=False)
+    issues = []
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            continue
+        pairs = min(i2 - i1, j2 - j1) if op == "replace" else 0
+        for k in range(pairs):
+            (ra, ca), (rb, cb) = a[i1 + k], b[j1 + k]
+            issues.append(("ERROR", "Notes row %d: %s\n          %s row %d: %s"
+                           % (ra, show(ca), summary_name, rb, show(cb))))
+        for ra, ca in a[i1 + pairs:i2]:
+            issues.append(("ERROR", "Only in Notes (row %d): %s" % (ra, show(ca))))
+        for rb, cb in b[j1 + pairs:j2]:
+            issues.append(("ERROR", "Only in %s (row %d): %s" % (summary_name, rb, show(cb))))
+    return issues
 
 
 def design_index(rows):
