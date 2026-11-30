@@ -1580,6 +1580,16 @@ def check_wired(g, notes, diagram, drop, rep):
 # WIRELESS
 # =============================================================================
 
+# A Drop_List port is an AP when it's a TRUNK and column P holds an AP name:
+# RACKID_... (78Q505_2_210) with no X# in it and not an IPDVS device.
+DROP_AP_NAME_RE = re.compile(r"^\s*\d{2}[A-Za-z]\d{3}_")
+
+
+def is_drop_ap(x):
+    return (x["vlan"] == "TRUNK" and bool(DROP_AP_NAME_RE.match(x["p"]))
+            and not HOST_RE.search(x["p"]) and "ipdvs" not in x["p"].lower())
+
+
 def check_wireless_data(g, drop, rep):
     T = "Wireless_Design_Data"
     my_hdr = g.text(WDATA_HEADER_ROW, col(WDATA_MATCH_COL)) or "column %s" % WDATA_MATCH_COL
@@ -1618,6 +1628,19 @@ def check_wireless_data(g, drop, rep):
                           % (r, my_hdr, mine, drop_hdr,
                              ", ".join(d["p"] or "blank" for d in rows), dev, port,
                              ", ".join(str(d["row"]) for d in rows)))
+    # the other way round: every AP port in Drop_List should have a row here
+    missing = []
+    for h, d in drop["devices"].items():
+        if d["x"] is None:
+            continue
+        for port, rows in sorted(d["ports"].items()):
+            for x in rows:
+                if x["simple"] and is_drop_ap(x) and (d["x"], port) not in seen:
+                    missing.append("          %s port %d (row %d): %s" % (h, port, x["row"], x["p"]))
+                    break
+    if missing:
+        rep.error(T, "%d AP(s) in Drop_List (column %s) have no row in Wireless_Design_Data:\n%s"
+                  % (len(missing), DROP_WIRELESS_COL, "\n".join(missing)))
     check_network_tags(g, rep)
     check_drop_numbers(g, rep)
     check_addresses(g, rep)
