@@ -1693,9 +1693,17 @@ def _wdata_col(g, fixed, words):
 
 
 def _drop_id(label):
-    """'G296B-D002 W1' -> 'D002' (the drop number), or ''."""
-    m = re.search(r"(?<![A-Za-z0-9])(D\d+)(?![0-9])", label, re.I)
-    return m.group(1).upper() if m else ""
+    """'G296B-D002 W1' -> 'D002' (the drop number), or ''.  A wireless drop
+    written with W instead of D ('G296B-W002') gives the same 'D002'."""
+    for letter in "DW":                         # a D number wins over the W1 suffix
+        m = re.search(r"(?<![A-Za-z0-9])%s(\d+)(?![0-9])" % letter, label, re.I)
+        if m:
+            return "D" + m.group(1)
+    return ""
+
+
+# A drop that uses W instead of D ('G296B-W002') needs no W1 suffix.
+WDATA_W_DROP_RE = re.compile(r"(?<![A-Za-z0-9])W\d+(?![0-9])", re.I)
 
 
 def check_drop_numbers(g, rep):
@@ -1720,7 +1728,7 @@ def check_drop_numbers(g, rep):
             vals.append(v)
             if not v:
                 blank.setdefault(name, []).append(r)
-            elif not suffix.search(v):
+            elif not suffix.search(v) and not WDATA_W_DROP_RE.search(v):
                 wrong.setdefault(name, []).append((r, v))
         if len(vals) == 2 and all(vals) and _drop_id(vals[0]) and _drop_id(vals[1]) \
                 and _drop_id(vals[0]) != _drop_id(vals[1]):
