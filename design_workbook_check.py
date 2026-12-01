@@ -1695,11 +1695,18 @@ def _wdata_col(g, fixed, words):
 def _drop_id(label):
     """'G296B-D002 W1' -> 'D002' (the drop number), or ''.  A wireless drop
     written with W instead of D ('G296B-W002') gives the same 'D002'."""
+    return _drop_parts(label)[1]
+
+
+def _drop_parts(label):
+    """'G296B-D002 W1' -> ('G296B', 'D002'); 'G296B-W002' -> ('G296B', 'D002').
+    The room is whatever comes before the drop number.  ('', '') if none."""
     for letter in "DW":                         # a D number wins over the W1 suffix
         m = re.search(r"(?<![A-Za-z0-9])%s(\d+)(?![0-9])" % letter, label, re.I)
         if m:
-            return "D" + m.group(1)
-    return ""
+            room = re.sub(r"[\s\-_]+$", "", label[:m.start()]).strip().upper()
+            return room, "D%03d" % int(m.group(1))
+    return "", ""
 
 
 # A drop that uses W instead of D ('G296B-W002') needs no W1 suffix.
@@ -1737,6 +1744,20 @@ def check_drop_numbers(g, rep):
         rep.warn(T, "%s does not end with %s on %d row(s) - check whether the %s label is missing:\n%s"
                  % (name, WDATA_DROP_SUFFIX, len(items), WDATA_DROP_SUFFIX,
                                        "\n".join("          row %d: %s" % (r, v) for r, v in items)))
+    # the same drop number twice in one room (D002 and D002-W1, or W002 and D002)
+    dc, dname = cols[0]                        # Faceplate ID (Patch Panel if that's all there is)
+    used = OrderedDict()                       # (room, D###) -> [(row, label)]
+    for r in range(WDATA_FIRST_ROW, g.nrows + 1):
+        v = g.text(r, dc)
+        room, drop = _drop_parts(v)
+        if room and drop:
+            used.setdefault((room, drop), []).append((r, v))
+    dups = [(k, v) for k, v in used.items() if len(v) > 1]
+    if dups:
+        rep.error(T, "%d drop number(s) are used more than once in the same room (%s):\n%s"
+                  % (len(dups), dname, "\n".join(
+                      "          room %s %s: %s" % (room, drop, ", ".join("row %d '%s'" % rv for rv in rows))
+                      for (room, drop), rows in dups)))
     if differ:
         rep.warn(T, "%s and %s have different drop numbers on %d row(s):\n%s"
                  % (cols[0][1], cols[1][1], len(differ),
