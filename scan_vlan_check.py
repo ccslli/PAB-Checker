@@ -289,7 +289,8 @@ RACK_REQUIRED = [
     ("Terminal server (TS)",  r"\(TS\)|terminal\s*server|C1100TG", 1),
     ("Router",                r"router|\bC8300\b|\bISR\b", 1),
 ]
-RACK_REQUIRED_ROOMS = ["MDF", "Server"]     # room types (BV) where they may be
+RACK_REQUIRED_ROOMS = ["MDF", "Server"]     # room types (BV) where they may be; counted across all of
+                                            # them together, so MDF-only sites and MDF + Server room both work
 RACK_PDU_RE = r"AP9571A"                    # PDUs counted per closet (as on Wired_Equipment_List)
 
 
@@ -323,6 +324,16 @@ def rack_label(host):
         if model.upper().startswith(prefix.upper()) and want_role in (None, role):
             return label
     return None
+
+
+def _rooms_text(places):
+    """'MDF' or 'MDF or Server room' - only the rooms this site actually has."""
+    have = []
+    for t in RACK_REQUIRED_ROOMS:
+        if any(core.norm(t) in core.norm(b["type"]) for b in places):
+            have.append(t)
+    have = have or RACK_REQUIRED_ROOMS
+    return " or ".join(h if h.upper() == "MDF" else h + " room" for h in have)
 
 
 def check_rack(blocks, parsed, rack_tab="Rack Elevations"):
@@ -374,13 +385,13 @@ def check_rack(blocks, parsed, rack_tab="Rack Elevations"):
 
     # ---- firewall / terminal server / router ----------------------------------
     rooms = {core.norm(t) for t in RACK_REQUIRED_ROOMS}
-    places = [b for b in blocks if any(core.norm(b["type"]).startswith(t) for t in rooms)]
+    places = [b for b in blocks if any(t in core.norm(b["type"]) for t in rooms)]
     for name, pattern, count in RACK_REQUIRED:
         rx = re.compile(pattern, re.I)
         hits = [(b, r, item) for b in places for r, item, _ in b["items"] if rx.search(item)]
         if len(hits) < count:
-            issues.append(("ERROR", "%s: %d found in the %s room racks, %d needed."
-                           % (name, len(hits), " / ".join(RACK_REQUIRED_ROOMS), count)))
+            issues.append(("ERROR", "%s: %d found in the %s racks, %d needed."
+                           % (name, len(hits), _rooms_text(places), count)))
         elif len(hits) > count:
             issues.append(("WARN", "%s: %d found (%s), %d expected."
                            % (name, len(hits), "; ".join("%s row %d: %s" % (where(b), r, i) for b, r, i in hits),
