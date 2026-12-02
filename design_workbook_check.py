@@ -97,6 +97,9 @@ DROP_IPDVS_LABEL = "IOT_IPDVS"
 # cameras, so they are not expected on the Camera Information tab.
 DROP_IPDVS_NOT_CAMERA = ["Server", "UPS", "MVS", "Safer Access"]
 DROP_HEADER_ROW = 3              # column titles, used in messages
+# Ports counted as QSFP (Network_Diagram 'QSFPs Used' on the X1 cores) instead of
+# SFP: the 40/100G ports, e.g. Hu1/0/49, HundredGigE1/0/50, Fo1/1/1.
+DROP_QSFP_PORT_RE = re.compile(r"^\s*(hu|fo|hundred|forty)", re.I)
 # Notes 'Safer Access' ports for these components must be labelled exactly
 # "Safer Access (<name>)" in Drop_List column P.  Sites with two sets add 1 or 2:
 # "Safer Access (Main Entrance 1)".  When the Notes component has a number
@@ -913,7 +916,8 @@ def _find_label(g, r0, c0, word, row_span, col_span):
     best = None
     for r in range(r0 + row_span[0], r0 + row_span[1] + 1):
         for c in range(max(1, c0 + col_span[0]), c0 + col_span[1] + 1):
-            if word in norm(g.text(r, c)):
+            n = norm(g.text(r, c))
+            if word in n and not (word == "sfpsused" and "qsfp" in n):
                 cand = (r - r0, abs(c - c0), r, c)
                 if best is None or cand < best:
                     best = cand
@@ -944,7 +948,7 @@ def parse_diagram(g, rep):
         for c, t in g.row_cells(r):
             for m in HOST_RE.finditer(t):
                 host = m.group(1).upper()
-                inst = {"host": host, "cell": a1(r, c), "sfps": None, "ports": None,
+                inst = {"host": host, "cell": a1(r, c), "sfps": None, "ports": None, "qsfps": None,
                         "x": host_x(host), "model": host_model(host)}
                 sfp = _find_label(g, r, c, "sfpsused", (1, 3), (-2, 6))
                 anchor = sfp or (r, c)
@@ -959,6 +963,10 @@ def parse_diagram(g, rep):
                 if prt and inst.get("has_block"):
                     inst["has_ports_label"] = True
                     inst["ports"] = _value_right_of(g, prt[0], prt[1])
+                qsfp = _find_label(g, anchor[0], anchor[1], "qsfpsused", (1, 3), (-1, 1)) if sfp else None
+                if qsfp and inst.get("has_block"):           # X1 cores
+                    inst["has_qsfps_label"] = True
+                    inst["qsfps"] = _value_right_of(g, qsfp[0], qsfp[1])
                 instances.append(inst)
     hosts = OrderedDict()
     for i in instances:
@@ -976,6 +984,8 @@ def parse_diagram(g, rep):
             # core switches list QSFPs instead of Ports Used - only checked when present
             if b.get("has_ports_label") and not isinstance(b["ports"], (int, float)):
                 rep.error(T, "%s: 'Ports Used' has no number beside it." % host)
+            if b.get("has_qsfps_label") and not isinstance(b["qsfps"], (int, float)):
+                rep.error(T, "%s: 'QSFPs Used' has no number beside it." % host)
     return {"instances": instances, "hosts": hosts}
 
 
@@ -1019,15 +1029,20 @@ def parse_drop(g, rep):
                           % (host, devices[host]["row"], r))
             cur = devices.setdefault(host, {"host": host, "row": r, "ports": defaultdict(list),
                                             "x": host_x(host), "model": host_model(host),
-                                            "used_ports": 0, "used_sfps": 0})
+                                            "used_ports": 0, "used_sfps": 0, "used_qsfps": 0})
             continue
         if cur is None:
             continue
         # used = something in Drop Number (unused ports show 0 from a formula);
         # plain numbered ports are copper, anything else (Te1/1/1, 1_C9300X-NM-8Y_1,
-        # Twe1/0/1) is a modular / SFP port
+        # Twe1/0/1) is a modular / SFP port, and Hu1/0/49 / Fo1/1/1 is a QSFP port
         if g.text(r, pc) and g.text(r, dc) and num(g.get(r, dc)) != 0:
-            cur["used_ports" if port_is_simple(g.get(r, pc)) else "used_sfps"] += 1
+            if port_is_simple(g.get(r, pc)):
+                cur["used_ports"] += 1
+            elif DROP_QSFP_PORT_RE.match(g.text(r, pc)):
+                cur["used_qsfps"] += 1
+            else:
+                cur["used_sfps"] += 1
         port = parse_port(g.get(r, pc))
         if port is None:
             continue
@@ -1156,15 +1171,29 @@ def check_drop(notes, diagram, drop, rep):
             rep.error(T, "%s (row %d) is not in Notes or Network_Diagram%s."
                       % (h, d["row"], " - possible typo of %s" % hint if hint else ""))
 
-    # Network_Diagram 'Ports Used' / 'SFPs Used' vs ports with a drop number
+    # Network_Diagram 'Ports Used' / 'SFPs Used' / 'QSFPs Used' vs ports with a drop number.
+    # Access switches and X0: Ports Used = copper ports, SFPs Used = uplinks (modular ports).
+    # X1: SFPs Used = its fiber links; QSFPs Used only when there are two cores (X1-A / X1-B).
+    n_cores = len(drop.get("cores") or []) or sum(1 for s in notes["new_hosts"].values() if s["x"] == 1)
     for h, lst in diagram["hosts"].items():
         d = devs.get(h)
         if d is None:
             continue
         for b in lst:
-            if not b.get("has_block") or not b.get("has_ports_label"):
-                continue        # core switches (QSFP blocks) aren't compared
-            for key, label, word in (("ports", "Ports Used", "port"), ("sfps", "SFPs Used", "SFP/modular port")):
+            if not b.get("has_block"):
+                continue
+            if d["x"] == 1 and b.get("has_qsfps_label") and isinstance(b["qsfps"], (int, float)):
+                if n_cores < 2 and int(b["qsfps"]) != 0:
+                    rep.error("Network_Diagram", "%s: 'QSFPs Used' is %d, but it should be 0 with only one X1 "
+                                                 "core (QSFPs are only used between X1-A and X1-B)."
+                              % (h, int(b["qsfps"])))
+                elif n_cores >= 2 and int(b["qsfps"]) == 0 and d["used_qsfps"] == 0:
+                    rep.error("Network_Diagram", "%s: 'QSFPs Used' is 0, but with two X1 cores (X1-A / X1-B) "
+                                                 "the cores are linked on QSFP ports." % h)
+            for key, label, word in (("ports", "Ports Used", "port"), ("sfps", "SFPs Used", "SFP/modular port"),
+                                     ("qsfps", "QSFPs Used", "QSFP port")):
+                if key != "sfps" and not b.get("has_%s_label" % key):
+                    continue
                 shown, have = b[key], d["used_%s" % key]
                 if isinstance(shown, (int, float)) and int(shown) != have:
                     rep.error("Network_Diagram", "%s: '%s' is %d but Drop_List has %d %s%s with a drop number."
