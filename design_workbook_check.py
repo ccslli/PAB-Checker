@@ -163,6 +163,12 @@ WDATA_PORT_COL = "G"
 WDATA_X_COL = "H"
 WDATA_MODEL_COL = "L"
 WDATA_ADDRESS_COL = "R"          # address, row 5 down: must not be blank or an Excel error
+# "City, ST ZIP" in the address: a comma between city and state is all that's
+# required - extra spaces are fine ("Brooklyn ,  NY 11245").  Every cell on the
+# tab that ends in a state + ZIP is checked (usually row 7 / column R), so the
+# cell's position doesn't matter.
+WDATA_CITY_STATE_ZIP_RE = re.compile(r"[A-Za-z][A-Za-z .'\-]*?\s*,\s*[A-Za-z]{2}\.?\s*\d{5}(?:-\d{4})?\s*$")
+WDATA_STATE_ZIP_TAIL_RE = re.compile(r"[A-Za-z].*\b[A-Z]{2}\.?\s*\d{5}(?:-\d{4})?\s*$")
 # Faceplate ID and Patch Panel (e.g. G296B-D002-W1 / 244-D002-W1) should both end
 # with W1 (the W1 label; "-W1" or " W1"), and normally carry the same drop number
 # (D002).  Anything else is a warning to go and check.  The columns are found by
@@ -1815,6 +1821,7 @@ def check_wireless_data(g, drop, rep):
     check_network_tags(g, rep)
     check_drop_numbers(g, rep)
     check_addresses(g, rep)
+    check_city_state_zip(g, rep)
     rep.note(T, "AP model counts: %s." % (", ".join("%s = %d" % (labels[k], v) for k, v in counts.items()) or "none"))
     return {"counts": counts, "labels": labels}
 
@@ -1848,6 +1855,39 @@ def check_addresses(g, rep):
             problems.setdefault("is blank", []).append(r)
     for what, rows in problems.items():
         rep.error(T, "%s %s (%s %s)." % (name, what, "row" if len(rows) == 1 else "rows", _row_ranges(rows)))
+
+
+def check_city_state_zip(g, rep):
+    """Any cell ending in a state + ZIP ('... Brooklyn NY 11245') must have a comma
+    between the city and the state.  Each wrong value is listed once."""
+    T = "Wireless_Design_Data"
+    found, bad = 0, OrderedDict()                 # value -> [cells]
+    for r in range(1, g.nrows + 1):
+        for c, t in g.row_cells(r):
+            if not WDATA_STATE_ZIP_TAIL_RE.search(t):
+                continue
+            found += 1
+            if not WDATA_CITY_STATE_ZIP_RE.search(t):
+                bad.setdefault(t, []).append(a1(r, c))
+    if bad:
+        rep.error(T, "Address is not in the 'City, ST ZIP' format (needs a comma between the city and "
+                     "the state, e.g. 'Brooklyn, NY 11245'):\n%s"
+                  % "\n".join("          %s: '%s'" % (_cells_text(cells), v) for v, cells in bad.items()))
+    elif not found:
+        rep.warn(T, "No 'City, ST ZIP' address found on the tab (e.g. 'Brooklyn, NY 11245').")
+
+
+def _cells_text(cells):
+    """['R5', 'R6', 'R7', 'R9'] -> 'R5-R7, R9' (rows of one column grouped)."""
+    out = []
+    for cell in cells:
+        m = re.match(r"([A-Z]+)(\d+)$", cell)
+        if out and out[-1][0] == m.group(1) and int(m.group(2)) == out[-1][2] + 1:
+            out[-1][2] = int(m.group(2))
+        else:
+            out.append([m.group(1), int(m.group(2)), int(m.group(2))])
+    shown = ["%s%d" % (c, a) if a == b else "%s%d-%s%d" % (c, a, c, b) for c, a, b in out]
+    return ", ".join(shown[:6]) + (" + %d more" % (len(shown) - 6) if len(shown) > 6 else "")
 
 
 def _wdata_col(g, fixed, words):
