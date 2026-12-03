@@ -462,14 +462,29 @@ def read_design(path):
     return tabs["dld"], source
 
 
+# Only rows with switch information (a hostname or X#) in these columns are
+# compared - headings, hidden template rows ('Server 1 | 211', 'Component | Old
+# Switch / Port | ...') and rows like 'Not found / 20' are left out.
+SUMMARY_SWITCH_COLS = ("B", "C")
+
+
+def _has_switch_info(row):
+    for letter in SUMMARY_SWITCH_COLS:
+        i = core.col(letter) - 1
+        t = core.clean(row[i]) if i < len(row) else ""
+        if t and (core.HOST_RE.search(t) or re.search(r"(?<![A-Za-z0-9])X\s*\d+", t, re.I)):
+            return True
+    return False
+
+
 def _note_rows(rows, start, end):
-    """[(row number, [cell texts])] for rows start..end with at least two filled
-    cells (lone headings / empty placeholders like 'Access Switch 5' are skipped)."""
+    """[(row number, [cell texts])] for rows start..end with switch information
+    in column B or C (see SUMMARY_SWITCH_COLS)."""
     out = []
     for r in range(start, min(end, len(rows)) + 1):
-        cells = [core.clean(v) for v in rows[r - 1]]
-        cells = [c for c in cells if c]
-        if len(cells) >= 2:
+        row = rows[r - 1]
+        cells = [c for c in (core.clean(v) for v in row) if c]
+        if len(cells) >= 2 and _has_switch_info(row):
             out.append((r, cells))
     return out
 
