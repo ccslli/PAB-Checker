@@ -2148,10 +2148,8 @@ def check_switch_table(g, tab, drop, rep, covered, camera_names=False):
             covered.add((x, port))
             if _check_ipdvs_port(tab, ref, host, x, port, drop, rep) and camera_names:
                 _check_camera_name(tab, r, g.text(r, col(CAMERA_NAME_COL)), host, x, port, drop, rep)
-    if not n:
-        rep.warn(tab, "'Switch Name' / 'Switch Port' header found (row %d, columns %s) but those "
-                      "columns are empty beneath it."
-                 % (r0, ", ".join("%s/%s" % (col_letter(a), col_letter(b)) for a, b in pairs)))
+    # an empty table is fine: a site without cameras leaves it blank, and the
+    # missing-IPDVS-info error covers sites whose Drop_List has camera ports
     return n
 
 
