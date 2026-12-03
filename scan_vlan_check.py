@@ -293,6 +293,13 @@ RACK_REQUIRED_ROOMS = ["MDF", "Server"]     # room types (BV) where they may be;
                                             # them together, so MDF-only sites and MDF + Server room both work
 RACK_PDU_RE = r"AP9571A"                    # PDUs counted per closet (as on Wired_Equipment_List)
 
+# Home runs (Drop List Draft rows with DIRECT in column F): block start + 60..67
+# (rows 64-71, 133-140, ...), in two sections of (Existing SW/Prt, New SW/Port,
+# Notes).  'X3/29' or 'X3 / 29'.  Existing must be a Drop List Draft A / B, New its
+# C / D; Notes isn't checked.
+RACK_HOME_RUN_ROWS = (60, 67)
+RACK_HOME_RUN_SECTIONS = [("BH", "BL", "BP"), ("BU", "BY", "CC")]
+
 
 def read_rack(rows):
     """Proposed Rack blocks -> [dict(row, room, type, rack, items=[(row, item, name)])]."""
@@ -310,10 +317,71 @@ def read_rack(rows):
             item, name = cell(r, "item"), cell(r, "name")
             if item or name:
                 items.append((r, item, name))
+        home = []
+        for r in range(b + RACK_HOME_RUN_ROWS[0], min(b + RACK_HOME_RUN_ROWS[1], len(rows)) + 1):
+            row = rows[r - 1]
+            for old_c, new_c, _ in RACK_HOME_RUN_SECTIONS:
+                get = lambda L: core.clean(row[core.col(L) - 1]) if core.col(L) - 1 < len(row) else ""
+                old, new = get(old_c), get(new_c)
+                if old or new:
+                    home.append({"row": r, "cell": "%s%d" % (old_c, r), "old": old, "new": new})
         room, typ, rack = cell(info, "room"), cell(info, "type"), cell(info, "rack")
-        if room or typ or items:
-            blocks.append({"row": b, "room": room, "type": typ, "rack": rack, "items": items})
+        if room or typ or items or home:
+            blocks.append({"row": b, "room": room, "type": typ, "rack": rack, "items": items,
+                           "home_runs": home})
     return blocks
+
+
+def _sw_port(text):
+    """'X3/29', 'X3 / 29', a hostname / port -> (X#, port) or (None, None)."""
+    sp = core.parse_switch_port(text)
+    return sp["x"], sp["port"]
+
+
+def check_home_runs(blocks, dld_rows, rack_tab="Rack Elevations"):
+    """Proposed Rack home runs vs the Drop List Draft rows with DIRECT in column F.
+    -> [(level, message)]"""
+    issues = []
+    index = design_index(dld_rows or [])
+    jc = core.col(DLD_COLS["jack"]) - 1
+    direct = OrderedDict()                       # (X#, port) -> first DIRECT row
+    for (x, port), rows in index.items():
+        for d in rows:
+            if "DIRECT" in d["jack"].upper():
+                direct.setdefault((x, port), d)
+    has_new = lambda d: core.norm(d["new_x"]) not in ("", "0") and core.norm(d["new_port"]) not in ("", "0")
+    seen = set()
+    for b in blocks:
+        for h in b.get("home_runs", []):
+            where = "%s %s (%s)" % (b["type"] or b["room"] or "?", h["cell"], h["old"] or "blank")
+            ox, op = _sw_port(h["old"])
+            if ox is None or op is None:
+                issues.append(("ERROR", "Home run %s: can't read an existing switch / port (e.g. X3/29)." % where))
+                continue
+            seen.add((ox, op))
+            rows = index.get((ox, op))
+            if not rows:
+                issues.append(("ERROR", "Home run %s isn't in %s columns %s / %s."
+                               % (where, DLD_SHEET, DLD_COLS["x"], DLD_COLS["port"])))
+                continue
+            d = next((d for d in rows if has_new(d)), rows[0])
+            if not any("DIRECT" in x["jack"].upper() for x in rows):
+                issues.append(("WARN", "Home run %s: %s row %d column %s is '%s', not DIRECT."
+                               % (where, DLD_SHEET, d["row"], DLD_COLS["jack"], d["jack"] or "blank")))
+            nx, np_ = _sw_port(h["new"])
+            want = (core.parse_x(d["new_x"]), core.parse_port(d["new_port"]))
+            if (nx, np_) != want:
+                issues.append(("ERROR", "Home run %s: New SW/Port is '%s', %s row %d has %s / %s in %s / %s."
+                               % (where, h["new"] or "blank", DLD_SHEET, d["row"], d["new_x"] or "blank",
+                                  d["new_port"] or "blank", DLD_COLS["new_x"], DLD_COLS["new_port"])))
+    missing = [(k, d) for k, d in direct.items() if k not in seen]
+    if missing:
+        issues.append(("ERROR", "%d DIRECT port(s) in %s aren't listed under Home Runs in the Proposed Rack:\n%s"
+                       % (len(missing), DLD_SHEET, "\n".join(
+                           "          X%s/%s -> %s/%s (%s row %d)" % (k[0], k[1], d["new_x"] or "?",
+                                                                     d["new_port"] or "?", DLD_SHEET, d["row"])
+                           for k, d in missing))))
+    return issues
 
 
 def rack_label(host):
@@ -336,7 +404,7 @@ def _rooms_text(places):
     return " or ".join(h if h.upper() == "MDF" else h + " room" for h in have)
 
 
-def check_rack(blocks, parsed, rack_tab="Rack Elevations"):
+def check_rack(blocks, parsed, rack_tab="Rack Elevations", dld_rows=None):
     """Proposed Rack vs the PAB workbook: every switch (Notes, Network_Diagram,
     Drop_List) in CE:CF with the right model in BQ:BZ; firewall / TS / router in
     the MDF or Server room; AP9571A PDUs per closet.  -> [(level, message)]"""
@@ -415,6 +483,10 @@ def check_rack(blocks, parsed, rack_tab="Rack Elevations"):
             issues.append(("ERROR", "PDUs in %s: expected **%d** (%d access switches), found **%d** (%s)."
                            % (name, exp, n_acc, got, "; ".join("%s: %d" % (where(b), sum(
                                1 for _, item, _ in b["items"] if pdu.search(item))) for b in mine))))
+
+    # ---- home runs vs Drop List Draft DIRECT rows ------------------------------
+    if dld_rows is not None:
+        issues += check_home_runs(blocks, dld_rows, rack_tab)
     return issues
 
 

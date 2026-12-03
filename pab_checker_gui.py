@@ -1090,7 +1090,7 @@ class ScanVlanDialog(QDialog):
         if not name:
             return ("Rack Elevations", [("WARN", "The design file has no 'Rack Elevations' tab.")])
         parsed = getattr(self.win.report, "parsed", None) or {}
-        return (name, self.svc.check_rack(self.svc.read_rack(tabs["rack"]), parsed, name))
+        return (name, self.svc.check_rack(self.svc.read_rack(tabs["rack"]), parsed, name, tabs.get("dld")))
 
     def show_results(self, path, fmt, info, groups, other, dld=None, index=None, summary=None, rack=None):
         svc, row = self.svc, CheckerWindow._row
