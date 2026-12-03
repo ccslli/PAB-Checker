@@ -944,10 +944,10 @@ class ScanVlanDialog(QDialog):
         lab = QLabel("Scan file")
         lab.setObjectName("fieldLabel")
         self.path = QLineEdit(self.settings.value("scan_vlans/file", "") or "")
-        self.path.setPlaceholderText("Browse... or paste the scan file's path")
+        self.path.setPlaceholderText("Optional - leave blank for a site without a scan")
         browse = QPushButton("Browse...")
         browse.clicked.connect(self.browse)
-        self.btn_run = QPushButton("Check scan")
+        self.btn_run = QPushButton("Run QA Check")
         self.btn_run.setObjectName("primary")
         self.btn_run.clicked.connect(self.run)
         file_row.addWidget(lab)
@@ -960,7 +960,7 @@ class ScanVlanDialog(QDialog):
         lab = QLabel("Design file")
         lab.setObjectName("fieldLabel")
         self.design = QLineEdit(self.settings.value("scan_vlans/design", "") or "")
-        self.design.setPlaceholderText("Optional - its Drop List Draft is checked against the scan")
+        self.design.setPlaceholderText("Required - Browse... or paste the design file's path")
         browse2 = QPushButton("Browse...")
         browse2.clicked.connect(self.browse_design)
         design_row.addWidget(lab)
@@ -984,7 +984,8 @@ class ScanVlanDialog(QDialog):
         bottom.addWidget(close)
         lay.addLayout(bottom)
         self.text = ""
-        self.view.setHtml('<p style="color:%s">Pick the scan file and its format, then Check scan.</p>' % MUTED)
+        self.view.setHtml('<p style="color:%s">Pick the design file (and the scan file and its format, if the '
+                          'site has one), then Run QA Check.</p>' % MUTED)
 
     def fmt(self):
         return next(k for k, b in self.fmt_buttons.items() if b.isChecked())
@@ -1027,11 +1028,15 @@ class ScanVlanDialog(QDialog):
             QMessageBox.information(self, "QA Check", "Run checks on the workbook first.")
             return
         path = self.path.text().strip().strip('"')
-        if not os.path.isfile(path):
-            QMessageBox.warning(self, "QA Check", "Can't find the scan file:\n%s" % (path or "(none)"))
+        if path and not os.path.isfile(path):
+            QMessageBox.warning(self, "QA Check", "Can't find the scan file:\n%s\n\n"
+                                                  "Leave it blank if the site has no scan." % path)
             return
         design = self.design.text().strip().strip('"')
-        if design and not os.path.isfile(design):
+        if not design:
+            QMessageBox.warning(self, "QA Check", "Pick the design file - QA Check needs it.")
+            return
+        if not os.path.isfile(design):
             QMessageBox.warning(self, "QA Check", "Can't find the design file:\n%s" % design)
             return
         fmt = self.fmt()
@@ -1039,12 +1044,14 @@ class ScanVlanDialog(QDialog):
         self.settings.setValue("scan_vlans/file", path)
         self.settings.setValue("scan_vlans/format", fmt)
         QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
-        try:
-            ports, info, every = self.svc.read_scan(path, fmt)
-        except Exception as exc:
-            QApplication.restoreOverrideCursor()
-            QMessageBox.critical(self, "QA Check", "The scan file couldn't be read.\n\n%s" % exc)
-            return
+        ports, info, every = [], [], None
+        if path:
+            try:
+                ports, info, every = self.svc.read_scan(path, fmt)
+            except Exception as exc:
+                QApplication.restoreOverrideCursor()
+                QMessageBox.critical(self, "QA Check", "The scan file couldn't be read.\n\n%s" % exc)
+                return
         dld, index, summary, rack = None, None, None, None
         if design:
             try:
@@ -1058,7 +1065,9 @@ class ScanVlanDialog(QDialog):
                        len(index), self.svc.check_design(ports, index))
             except Exception as exc:
                 dld = (design, None, 0, [("ERROR", "The design file couldn't be read: %s" % exc, None)])
-        groups, other = self.svc.check(ports, notes, every, index)
+        # without a scan only the design file's own checks run (rack, Network Summary,
+        # Drop List Draft duplicates)
+        groups, other = self.svc.check(ports, notes, every, index) if path else ([], {})
         QApplication.restoreOverrideCursor()
         self.show_results(path, fmt, info, groups, other, dld, index, summary, rack)
 
@@ -1097,11 +1106,33 @@ class ScanVlanDialog(QDialog):
             text.append(("[%s] " % level if level in ("ERROR", "WARN") else "") + core.Report.plain(msg))
 
         bad = sum(1 for g in groups if not g["ok"])
-        head("%s  (%s)" % (os.path.basename(path), svc.FORMATS[fmt]["title"]))
+        if path:
+            head("%s  (%s)" % (os.path.basename(path), svc.FORMATS[fmt]["title"]))
+        else:
+            head("No scan file")
         line("NOTE", "Compared with the Notes of %s." % self.win.checked_name)
+        if not path:
+            line("NOTE", "No scan file was picked, so the scan checks (special VLANs, other active VLANs, "
+                         "connected ports in Drop List Draft) were skipped.")
         for i in info:
             line("NOTE", i)
 
+        if path:
+            self._scan_sections(head, line, groups, other, index)
+        self._design_sections(head, line, dld, summary, rack, path)
+
+        self.view.setHtml('<div style="font-family:\'Segoe UI\', sans-serif; font-size:10pt">%s</div>'
+                          % "".join(html_parts))
+        self.text = "\n".join(text).strip()
+        self.btn_copy.setEnabled(True)
+        if not path:
+            self.setWindowTitle("QA Check - design file only")
+        else:
+            self.setWindowTitle("QA Check - %s" % ("all special VLANs match Notes" if not bad
+                                                          else "%d VLAN group(s) differ from Notes" % bad))
+
+    def _scan_sections(self, head, line, groups, other, index):
+        svc = self.svc
         head("Special VLANs vs Notes")
         for g in groups:
             lab = "%s (%s)" % (svc.vlan_label(g["vlans"]), g["name"])
@@ -1130,6 +1161,7 @@ class ScanVlanDialog(QDialog):
             for p in ps:
                 line("NOTE", "    %s%s" % (svc.port_text(p), svc.design_note(p, index)))
 
+    def _design_sections(self, head, line, dld, summary, rack, path):
         if rack:
             rname, issues = rack
             head("%s - Proposed Rack" % rname)
@@ -1154,16 +1186,10 @@ class ScanVlanDialog(QDialog):
                 line("NOTE", "Read from %s; %d existing switch / port(s) in columns A / B." % (source, n))
             if not issues:
                 line("OK", "Every connected port is in Drop List Draft with the same VLAN and description, "
-                           "and every non-AP port is patched (P) with a new switch / port.")
+                           "and every non-AP port is patched (P) with a new switch / port." if path else
+                           "No duplicated switch / port rows with more than one new switch / port.")
             for level, msg, _ in issues:
                 line(level, msg)
-
-        self.view.setHtml('<div style="font-family:\'Segoe UI\', sans-serif; font-size:10pt">%s</div>'
-                          % "".join(html_parts))
-        self.text = "\n".join(text).strip()
-        self.btn_copy.setEnabled(True)
-        self.setWindowTitle("QA Check - %s" % ("all special VLANs match Notes" if not bad
-                                                      else "%d VLAN group(s) differ from Notes" % bad))
 
 
 def embedded_icon():
