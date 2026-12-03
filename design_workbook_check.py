@@ -1866,9 +1866,10 @@ def check_city_state_zip(g, rep):
     """Every cell that looks like a city / state / zip ('Brooklyn NY 11245',
     'New York, NY', 'New York / NY 11216') must read 'City, ST 12345' - a comma
     between the city and state, and a ZIP.  Each wrong value is listed once;
-    nothing found at all is an error too."""
+    nothing found at all is an error too.  The street address goes in the cell
+    one row above (unless the cell holds the whole address, street included)."""
     T = "Wireless_Design_Data"
-    found, bad = 0, OrderedDict()                 # value -> [cells]
+    found, bad, no_street = 0, OrderedDict(), []  # value -> [cells]; (cell, value, cell above)
     for r in range(1, g.nrows + 1):
         for c, t in g.row_cells(r):
             if not WDATA_STATE_ZIP_TAIL_RE.search(t):
@@ -1876,11 +1877,18 @@ def check_city_state_zip(g, rep):
             found += 1
             if not WDATA_CITY_STATE_ZIP_RE.search(t):
                 bad.setdefault(t, []).append(a1(r, c))
+            has_street = re.match(r"\s*\d", t) or t.count(",") >= 2      # '1827 Archer St, Bronx, NY ...'
+            above = g.text(r - 1, c)
+            if not has_street and (not above or excel_error(g.get(r - 1, c))):
+                no_street.append((a1(r, c), t, a1(r - 1, c) if r > 1 else "the row above"))
     if bad:
         rep.error(T, "Address is not in the 'City, State Zip Code' format:\n%s"
                   % "\n".join("          %s: '%s'" % (_cells_text(cells), v) for v, cells in bad.items()))
     elif not found:
         rep.error(T, "Address is not in the 'City, State Zip Code' format - none found on the tab.")
+    if no_street:
+        rep.error(T, "Street address is missing - it should be in the row above the City, State Zip Code:\n%s"
+                  % "\n".join("          %s is blank (above %s: '%s')" % (up, cell, v) for cell, v, up in no_street))
 
 
 def _cells_text(cells):
