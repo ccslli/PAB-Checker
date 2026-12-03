@@ -1874,7 +1874,7 @@ def check_city_state_zip(g, rep):
                      "the state, e.g. 'Brooklyn, NY 11245'):\n%s"
                   % "\n".join("          %s: '%s'" % (_cells_text(cells), v) for v, cells in bad.items()))
     elif not found:
-        rep.warn(T, "No 'City, ST ZIP' address found on the tab (e.g. 'Brooklyn, NY 11245').")
+        rep.warn(T, 'Incorrect or no "City, State Zip Code" found.')
 
 
 def _cells_text(cells):
