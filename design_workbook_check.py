@@ -82,6 +82,19 @@ NOTES_SKIP_VALUES = {"", "na", "none", "tbd", "notused", "notapplicable"}
 
 # ---- Network_Diagram --------------------------------------------------------
 DIAGRAM_FIRST_ROW = 9
+# Fiber notation beside each switch: 'LC to LC' with '# pair(s)' under it, on the
+# side facing the X1 (left of the hostname, or right of it for the left-hand
+# columns), 1-3 rows below the hostname.  The number must match Drop_List:
+#   access switches / X0: the SFP ports with a drop number (= 'SFPs Used')
+#   X1: the ports (not QSFP) with a drop number that go to an access switch -
+#       X0, the firewall, router, etc. are left out
+DIAGRAM_HOST_WIDTH = 9           # merged hostname width, used when merges can't be read
+# X1 -> X0 link: a vertical merged cell 2 or 3 columns right of the X1 hostname,
+# within this many rows below it: '2 DAC Cables', or 'LC to LC' + '2 pairs'
+# (or '2 FIBER').  In a site with a server room X0 has its own 'LC to LC / #
+# pairs' like the access switches instead.
+DIAGRAM_X0_LINK_COLS = (2, 3)
+DIAGRAM_X0_LINK_ROWS = 15
 # Sheets where leftover values hidden underneath merged cells are ignored
 # (only the top-left cell of a merged block is what Excel displays).
 MERGE_CLEAN_SHEETS = ["diagram"]
@@ -97,6 +110,9 @@ DROP_IPDVS_LABEL = "IOT_IPDVS"
 # cameras, so they are not expected on the Camera Information tab.
 DROP_IPDVS_NOT_CAMERA = ["Server", "UPS", "MVS", "Safer Access"]
 DROP_HEADER_ROW = 3              # column titles, used in messages
+# Ports counted as QSFP (Network_Diagram 'QSFPs Used' on the X1 cores) instead of
+# SFP: the 40/100G ports, e.g. Hu1/0/49, HundredGigE1/0/50, Fo1/1/1.
+DROP_QSFP_PORT_RE = re.compile(r"^\s*(hu|fo|hundred|forty)", re.I)
 # Notes 'Safer Access' ports for these components must be labelled exactly
 # "Safer Access (<name>)" in Drop_List column P.  Sites with two sets add 1 or 2:
 # "Safer Access (Main Entrance 1)".  When the Notes component has a number
@@ -484,6 +500,7 @@ class Grid:
         self.name = name
         self.rows = [list(r) for r in rows]
         self.hidden = []         # (visible value, hidden value) under merged cells
+        self.merges = {}         # (row, col) of a merged block's top-left -> (rows, cols)
         self.nrows = len(self.rows)
         self.ncols = max((len(r) for r in self.rows), default=0)
 
@@ -913,7 +930,8 @@ def _find_label(g, r0, c0, word, row_span, col_span):
     best = None
     for r in range(r0 + row_span[0], r0 + row_span[1] + 1):
         for c in range(max(1, c0 + col_span[0]), c0 + col_span[1] + 1):
-            if word in norm(g.text(r, c)):
+            n = norm(g.text(r, c))
+            if word in n and not (word == "sfpsused" and "qsfp" in n):
                 cand = (r - r0, abs(c - c0), r, c)
                 if best is None or cand < best:
                     best = cand
@@ -944,7 +962,7 @@ def parse_diagram(g, rep):
         for c, t in g.row_cells(r):
             for m in HOST_RE.finditer(t):
                 host = m.group(1).upper()
-                inst = {"host": host, "cell": a1(r, c), "sfps": None, "ports": None,
+                inst = {"host": host, "cell": a1(r, c), "sfps": None, "ports": None, "qsfps": None,
                         "x": host_x(host), "model": host_model(host)}
                 sfp = _find_label(g, r, c, "sfpsused", (1, 3), (-2, 6))
                 anchor = sfp or (r, c)
@@ -959,7 +977,12 @@ def parse_diagram(g, rep):
                 if prt and inst.get("has_block"):
                     inst["has_ports_label"] = True
                     inst["ports"] = _value_right_of(g, prt[0], prt[1])
+                qsfp = _find_label(g, anchor[0], anchor[1], "qsfpsused", (1, 3), (-1, 1)) if sfp else None
+                if qsfp and inst.get("has_block"):           # X1 cores
+                    inst["has_qsfps_label"] = True
+                    inst["qsfps"] = _value_right_of(g, qsfp[0], qsfp[1])
                 instances.append(inst)
+    _diagram_fiber_labels(g, instances)
     hosts = OrderedDict()
     for i in instances:
         hosts.setdefault(i["host"], []).append(i)
@@ -976,7 +999,59 @@ def parse_diagram(g, rep):
             # core switches list QSFPs instead of Ports Used - only checked when present
             if b.get("has_ports_label") and not isinstance(b["ports"], (int, float)):
                 rep.error(T, "%s: 'Ports Used' has no number beside it." % host)
+            if b.get("has_qsfps_label") and not isinstance(b["qsfps"], (int, float)):
+                rep.error(T, "%s: 'QSFPs Used' has no number beside it." % host)
     return {"instances": instances, "hosts": hosts}
+
+
+PAIRS_RE = re.compile(r"(\d+)\s*pairs?\b", re.I)
+
+
+def _diagram_fiber_labels(g, instances):
+    """Attach the '# pair(s)' label beside each switch (inst['pairs']) and, for
+    the X1, the link down to X0 (inst['x0_link'])."""
+    cands = {}                                   # (row, col) -> number of pairs
+    for r in range(DIAGRAM_FIRST_ROW, g.nrows + 1):
+        for c, t in g.row_cells(r):
+            m = PAIRS_RE.search(t)
+            if m and "run" not in t.lower():
+                cands[(r, c)] = int(m.group(1))
+    taken = set()
+    for inst in instances:
+        if not inst.get("has_block"):
+            continue
+        r, c = cell_rc(inst["cell"])
+        w = g.merges.get((r, c), (1, DIAGRAM_HOST_WIDTH))[1] if g.merges else DIAGRAM_HOST_WIDTH
+        inst["end_col"] = c + w - 1
+        best = None
+        for (pr, pc), n in cands.items():
+            if (pr, pc) in taken or not (1 <= pr - r <= 3):
+                continue
+            if 1 <= c - pc <= 8:
+                d = c - pc
+            elif 1 <= pc - inst["end_col"] <= 6:
+                d = pc - inst["end_col"]
+            else:
+                continue
+            if best is None or (pr - r, d) < best[0]:
+                best = ((pr - r, d), (pr, pc), n)
+        if best:
+            taken.add(best[1])
+            inst["pairs"], inst["pairs_cell"] = best[2], a1(*best[1])
+        if inst["x"] == 1:
+            texts = []
+            for rr in range(r + 1, r + DIAGRAM_X0_LINK_ROWS + 1):
+                for off in DIAGRAM_X0_LINK_COLS:
+                    t = g.text(rr, inst["end_col"] + off)
+                    if t and "run" not in t.lower() and not HOST_RE.search(t):
+                        texts.append((a1(rr, inst["end_col"] + off), t))
+            if texts:
+                joined = " ".join(t for _, t in texts)
+                nums = [int(m.group(1)) for _, t in texts for m in [PAIRS_RE.search(t) or
+                        re.search(r"(\d+)\s*(dac|fiber|fibre)", t, re.I)] if m]
+                inst["x0_link"] = {"cell": texts[0][0], "text": " / ".join(t for _, t in texts),
+                                   "kind": "DAC" if re.search(r"\bdac\b", joined, re.I) else "fiber",
+                                   "count": nums[0] if nums else None}
 
 
 def check_diagram_vs_notes(notes, diagram, rep):
@@ -1019,15 +1094,20 @@ def parse_drop(g, rep):
                           % (host, devices[host]["row"], r))
             cur = devices.setdefault(host, {"host": host, "row": r, "ports": defaultdict(list),
                                             "x": host_x(host), "model": host_model(host),
-                                            "used_ports": 0, "used_sfps": 0})
+                                            "used_ports": 0, "used_sfps": 0, "used_qsfps": 0})
             continue
         if cur is None:
             continue
         # used = something in Drop Number (unused ports show 0 from a formula);
         # plain numbered ports are copper, anything else (Te1/1/1, 1_C9300X-NM-8Y_1,
-        # Twe1/0/1) is a modular / SFP port
+        # Twe1/0/1) is a modular / SFP port, and Hu1/0/49 / Fo1/1/1 is a QSFP port
         if g.text(r, pc) and g.text(r, dc) and num(g.get(r, dc)) != 0:
-            cur["used_ports" if port_is_simple(g.get(r, pc)) else "used_sfps"] += 1
+            if port_is_simple(g.get(r, pc)):
+                cur["used_ports"] += 1
+            elif DROP_QSFP_PORT_RE.match(g.text(r, pc)):
+                cur["used_qsfps"] += 1
+            else:
+                cur["used_sfps"] += 1
         port = parse_port(g.get(r, pc))
         if port is None:
             continue
@@ -1035,7 +1115,7 @@ def parse_drop(g, rep):
             "row": r, "port": port, "port_raw": g.text(r, pc),
             "simple": port_is_simple(g.get(r, pc)),
             "vlan": norm_vlan(g.get(r, vc)), "vlan_raw": g.text(r, vc),
-            "k": g.text(r, kc), "p": g.text(r, wc),
+            "k": g.text(r, kc), "p": g.text(r, wc), "dropno": g.text(r, dc),
         })
     by_x = defaultdict(list)
     for h, d in devices.items():
@@ -1137,6 +1217,76 @@ def _check_safer_access_label(T, ref, e, dev, rows, rep, sets=None):
                      ", ".join(h or "blank" for h in have), DROP_WIRELESS_COL, shown))
 
 
+def _mentions_x0(text):
+    m = HOST_RE.search(text)
+    if m:
+        return host_x(m.group(1)) == 0
+    return bool(re.search(r"(?<![A-Za-z0-9])X\s*0(?![0-9])", text, re.I))
+
+
+def _check_fiber_labels(diagram, devs, rep):
+    """Network_Diagram '# pair(s)' beside each switch and the X1 -> X0 link vs Drop_List."""
+    T = "Network_Diagram"
+    x0_links, x0_ports = [], []                 # diagram link(s); Drop_List X1 rows going to X0
+    for h, lst in diagram["hosts"].items():
+        d = devs.get(h)
+        for b in lst:
+            if not b.get("has_block"):
+                continue
+            if b["x"] == 1 and d is None:
+                continue                         # not in Drop_List (reported elsewhere)
+            if d is not None and d["x"] == 1:
+                rows = [x for xs in d["ports"].values() for x in xs
+                        if x["dropno"] and num(x["dropno"]) != 0
+                        and not DROP_QSFP_PORT_RE.match(x["port_raw"])]
+                access = [x for x in rows if HOST_RE.search(x["p"])
+                          and host_x(HOST_RE.search(x["p"]).group(1)) not in CORE_X_NUMBERS]
+                x0_ports += [(h, x) for x in rows if _mentions_x0(x["p"])]
+                if b.get("pairs") is not None and b["pairs"] != len(access):
+                    rep.error(T, "%s: '%d pairs' (%s) but Drop_List has %d port(s) with a drop number going to "
+                                 "access switches (X0, firewall, router etc. not counted)."
+                              % (h, b["pairs"], b["pairs_cell"], len(access)))
+                elif b.get("pairs") is None:
+                    rep.warn(T, "%s: no 'LC to LC / # pairs' found beside it." % h)
+                if b.get("x0_link"):
+                    x0_links.append((h, b["x0_link"]))
+                continue
+            if b.get("pairs") is not None:
+                have = d["used_sfps"] if d is not None else b.get("sfps")
+                if isinstance(have, (int, float)) and b["pairs"] != int(have):
+                    rep.error(T, "%s: '%d pair%s' (%s) but %s %d SFP/modular port(s) with a drop number."
+                              % (h, b["pairs"], "" if b["pairs"] == 1 else "s", b["pairs_cell"],
+                                 "Drop_List has" if d is not None else "'SFPs Used' is", int(have)))
+                if d is not None and d["x"] == 0:
+                    x0_links.append((h, {"cell": b["pairs_cell"], "kind": "fiber", "count": b["pairs"],
+                                         "text": "%d pairs" % b["pairs"]}))
+            elif b["x"] not in CORE_X_NUMBERS:
+                rep.warn(T, "%s: no 'LC to LC / # pair' found beside it." % h)
+
+    # X1 <-> X0
+    if not any(d["x"] == 1 for d in devs.values()) or not any(d["x"] == 0 for d in devs.values()):
+        return
+    if not x0_links:
+        rep.warn(T, "No X1 -> X0 connection found: nothing 2-3 columns right of the X1 hostname "
+                    "(e.g. '2 DAC Cables') and no 'LC to LC / # pairs' beside X0.")
+        return
+    shown = sum(l["count"] or 0 for _, l in x0_links)
+    where = "; ".join("'%s' (%s)" % (l["text"], l["cell"]) for _, l in x0_links)
+    if shown != len(x0_ports):
+        rep.error(T, "X1 -> X0 connection: %s, but Drop_List has %d X1 port(s) with a drop number going to X0%s."
+                  % (where, len(x0_ports), (" (%s)" % ", ".join("%s row %d" % (x["port_raw"], x["row"])
+                                                             for _, x in x0_ports)) if x0_ports else ""))
+    kinds = {l["kind"] for _, l in x0_links}
+    fiber = [x for _, x in x0_ports if re.search(r"fib", x["dropno"], re.I)]
+    dac = [x for _, x in x0_ports if re.search(r"\bdac\b", x["dropno"], re.I)]
+    if "DAC" in kinds and fiber:
+        rep.error(T, "X1 -> X0 connection: %s says DAC, but Drop_List has FIBER on %s."
+                  % (where, ", ".join("%s (row %d)" % (x["port_raw"], x["row"]) for x in fiber)))
+    elif kinds == {"fiber"} and dac:
+        rep.error(T, "X1 -> X0 connection: %s is fiber, but Drop_List has DAC on %s."
+                  % (where, ", ".join("%s (row %d)" % (x["port_raw"], x["row"]) for x in dac)))
+
+
 def check_drop(notes, diagram, drop, rep):
     T = "Drop_List"
     devs = drop["devices"]
@@ -1156,19 +1306,35 @@ def check_drop(notes, diagram, drop, rep):
             rep.error(T, "%s (row %d) is not in Notes or Network_Diagram%s."
                       % (h, d["row"], " - possible typo of %s" % hint if hint else ""))
 
-    # Network_Diagram 'Ports Used' / 'SFPs Used' vs ports with a drop number
+    # Network_Diagram 'Ports Used' / 'SFPs Used' / 'QSFPs Used' vs ports with a drop number.
+    # Access switches and X0: Ports Used = copper ports, SFPs Used = uplinks (modular ports).
+    # X1: SFPs Used = its fiber links; QSFPs Used only when there are two cores (X1-A / X1-B).
+    n_cores = len(drop.get("cores") or []) or sum(1 for s in notes["new_hosts"].values() if s["x"] == 1)
     for h, lst in diagram["hosts"].items():
         d = devs.get(h)
         if d is None:
             continue
         for b in lst:
-            if not b.get("has_block") or not b.get("has_ports_label"):
-                continue        # core switches (QSFP blocks) aren't compared
-            for key, label, word in (("ports", "Ports Used", "port"), ("sfps", "SFPs Used", "SFP/modular port")):
+            if not b.get("has_block"):
+                continue
+            if d["x"] == 1 and b.get("has_qsfps_label") and isinstance(b["qsfps"], (int, float)):
+                if n_cores < 2 and int(b["qsfps"]) != 0:
+                    rep.error("Network_Diagram", "%s: 'QSFPs Used' is %d, but it should be 0 with only one X1 "
+                                                 "core (QSFPs are only used between X1-A and X1-B)."
+                              % (h, int(b["qsfps"])))
+                elif n_cores >= 2 and int(b["qsfps"]) == 0 and d["used_qsfps"] == 0:
+                    rep.error("Network_Diagram", "%s: 'QSFPs Used' is 0, but with two X1 cores (X1-A / X1-B) "
+                                                 "the cores are linked on QSFP ports." % h)
+            for key, label, word in (("ports", "Ports Used", "port"), ("sfps", "SFPs Used", "SFP/modular port"),
+                                     ("qsfps", "QSFPs Used", "QSFP port")):
+                if key != "sfps" and not b.get("has_%s_label" % key):
+                    continue
                 shown, have = b[key], d["used_%s" % key]
                 if isinstance(shown, (int, float)) and int(shown) != have:
                     rep.error("Network_Diagram", "%s: '%s' is %d but Drop_List has %d %s%s with a drop number."
                               % (h, label, int(shown), have, word, "" if have == 1 else "s"))
+
+    _check_fiber_labels(diagram, devs, rep)
 
     # X1 uplinks: one per access switch, each naming a real switch
     if drop.get("uplinks") is not None:
@@ -1714,8 +1880,9 @@ WDATA_W_DROP_RE = re.compile(r"(?<![A-Za-z0-9])W\d+(?![0-9])", re.I)
 
 
 def check_drop_numbers(g, rep):
-    """Every AP row's Faceplate ID and Patch Panel should end with W1 and share
-    the same drop number (warnings, grouped)."""
+    """Every AP row's Faceplate ID and Patch Panel should end with W1 (one warning
+    line per row - they share the drop number, so both are usually wrong
+    together) and must have the same drop number (error)."""
     T = "Wireless_Design_Data"
     cols = [(c, g.text(WDATA_HEADER_ROW, c) or default) for c, default in (
         (_wdata_col(g, WDATA_FACEPLATE_COL, "faceplate"), "Faceplate ID"),
@@ -1725,7 +1892,7 @@ def check_drop_numbers(g, rep):
                     "not checked." % (WDATA_HEADER_ROW, WDATA_DROP_SUFFIX))
         return
     suffix = re.compile(r"[\s\-_]%s$" % re.escape(WDATA_DROP_SUFFIX), re.I)
-    wrong, blank, differ = OrderedDict(), OrderedDict(), []
+    wrong, blank, differ = [], OrderedDict(), []
     for r in range(WDATA_FIRST_ROW, g.nrows + 1):
         if not any(g.text(r, col(c)) for c in (WDATA_MODEL_COL, WDATA_PORT_COL, WDATA_X_COL)):
             continue                                    # not an AP row
@@ -1735,15 +1902,15 @@ def check_drop_numbers(g, rep):
             vals.append(v)
             if not v:
                 blank.setdefault(name, []).append(r)
-            elif not suffix.search(v) and not WDATA_W_DROP_RE.search(v):
-                wrong.setdefault(name, []).append((r, v))
+        if any(v and not suffix.search(v) and not WDATA_W_DROP_RE.search(v) for v in vals):
+            wrong.append((r, " / ".join(v or "blank" for v in vals)))
         if len(vals) == 2 and all(vals) and _drop_id(vals[0]) and _drop_id(vals[1]) \
                 and _drop_id(vals[0]) != _drop_id(vals[1]):
             differ.append((r, vals[0], vals[1]))
-    for name, items in wrong.items():
+    if wrong:
         rep.warn(T, "%s does not end with %s on %d row(s) - check whether the %s label is missing:\n%s"
-                 % (name, WDATA_DROP_SUFFIX, len(items), WDATA_DROP_SUFFIX,
-                                       "\n".join("          row %d: %s" % (r, v) for r, v in items)))
+                 % (" / ".join(n for _, n in cols), WDATA_DROP_SUFFIX, len(wrong), WDATA_DROP_SUFFIX,
+                    "\n".join("          row %d: %s" % (r, v) for r, v in wrong)))
     # the same drop number twice in one room (D002 and D002-W1, or W002 and D002)
     dc, dname = cols[0]                        # Faceplate ID (Patch Panel if that's all there is)
     used = OrderedDict()                       # (room, D###) -> [(row, label)]
@@ -1759,7 +1926,7 @@ def check_drop_numbers(g, rep):
                       "          room %s %s: %s" % (room, drop, ", ".join("row %d '%s'" % rv for rv in rows))
                       for (room, drop), rows in dups)))
     if differ:
-        rep.warn(T, "%s and %s have different drop numbers on %d row(s):\n%s"
+        rep.error(T, "%s and %s have different drop numbers on %d row(s):\n%s"
                  % (cols[0][1], cols[1][1], len(differ),
                     "\n".join("          row %d: %s / %s" % d for d in differ)))
     for name, rows in blank.items():
@@ -1981,10 +2148,8 @@ def check_switch_table(g, tab, drop, rep, covered, camera_names=False):
             covered.add((x, port))
             if _check_ipdvs_port(tab, ref, host, x, port, drop, rep) and camera_names:
                 _check_camera_name(tab, r, g.text(r, col(CAMERA_NAME_COL)), host, x, port, drop, rep)
-    if not n:
-        rep.warn(tab, "'Switch Name' / 'Switch Port' header found (row %d, columns %s) but those "
-                      "columns are empty beneath it."
-                 % (r0, ", ".join("%s/%s" % (col_letter(a), col_letter(b)) for a, b in pairs)))
+    # an empty table is fine: a site without cameras leaves it blank, and the
+    # missing-IPDVS-info error covers sites whose Drop_List has camera ports
     return n
 
 
@@ -2070,9 +2235,8 @@ def _video_items(g):
 def check_video(g, notes, drop, rep, covered):
     T = "Video Servers & Consoles"
     ipdvs = [e for e in notes["entries"] if e["section"] == "IPDVS" and not e.get("skip")]
-    if not ipdvs:
-        rep.error(T, "Notes has no usable IPDVS section to compare against.")
     items = _video_items(g)
+    filled = sum(1 for _, _, x, port, _, _ in items if x is not None or port is not None)
     matched = set()
     for label, where, x, port, raw, pat in items:
         cands = [e for e in ipdvs if re.search(pat, e["component"].lower())]
@@ -2101,6 +2265,7 @@ def check_video(g, notes, drop, rep, covered):
         if id(e) not in matched and re.search(VIDEO_TAB_COMPONENTS, e["component"], re.I):
             rep.warn(T, "Notes IPDVS component '%s' (X%s port %s) was not matched to any cell on this tab."
                      % (e["component"], e["x"], e["port"]))
+    return filled
 
 
 # =============================================================================
@@ -2148,8 +2313,9 @@ def run_checks(grids):
     if grids.get("pos"):
         guard(name["pos"], check_pos, grids["pos"], notes, drop, rep)
     covered = set()                    # IPDVS ports accounted for on the video / camera tabs
+    video_filled = camera_rows = 0
     if grids.get("video"):
-        guard(name["video"], check_video, grids["video"], notes, drop, rep, covered)
+        video_filled = guard(name["video"], check_video, grids["video"], notes, drop, rep, covered) or 0
     camera_table = False
     for k in SWITCH_TABLE_SHEETS:
         if grids.get(k):
@@ -2157,10 +2323,24 @@ def run_checks(grids):
                           k == "camera")
             if k == "camera":
                 camera_table = found is not None
+                camera_rows = found or 0
                 if not camera_table:
                     rep.warn(name[k], "No 'Switch Name' / 'Switch Port' header found in the first %d rows."
                              % SWITCH_TABLE_HEADER_ROWS)
-    if camera_table and have_drop:
+    # IOT_IPDVS ports on access switches, but no IPDVS information anywhere
+    notes_ipdvs = any(e["section"] == "IPDVS" and not e.get("skip") for e in notes["entries"])
+    no_info = have_drop and not (notes_ipdvs or video_filled or camera_rows)
+    if no_info:
+        ports = ["%s port %d (row %d)" % (h, port, x["row"]) for h, d in drop["devices"].items()
+                 if d["x"] is not None and d["x"] not in CORE_X_NUMBERS
+                 for port, rows in sorted(d["ports"].items()) for x in rows[:1]
+                 if norm(DROP_IPDVS_LABEL) in norm(x["k"])]
+        if ports:
+            rep.error(name["video"], "Drop_List has %d %s port(s) on access switches, but there is no IPDVS "
+                                     "information in Notes, %s or %s:\n%s"
+                      % (len(ports), DROP_IPDVS_LABEL, name["video"], name["camera"],
+                         "\n".join("          " + p_ for p_ in ports)))
+    elif camera_table and have_drop:
         guard(name["camera"], check_ipdvs_coverage, name["camera"], notes, drop, covered, rep)
     return rep, {"notes": notes, "diagram": diagram, "drop": drop, "wdata": wdata}
 
@@ -2431,9 +2611,11 @@ def read_grids(wb, progress=None):
                 vals = ((vals,),)
         hidden = []
         if key in MERGE_CLEAN_SHEETS:
-            vals, hidden = _drop_values_hidden_by_merges(ws, vals)
+            vals, hidden, merges = _drop_values_hidden_by_merges(ws, vals)
         grids[key] = Grid(ws.Name, vals)
         grids[key].hidden = hidden
+        if key in MERGE_CLEAN_SHEETS:
+            grids[key].merges = merges
     return grids
 
 
@@ -2441,9 +2623,10 @@ def _drop_values_hidden_by_merges(ws, vals):
     """A merged block only shows its top-left cell, but the other cells can still
     hold old values (e.g. a previous hostname).  Blank those so only what is
     visible in Excel gets checked.
-    Returns (cleaned rows, [(visible value, hidden value), ...])."""
+    Returns (cleaned rows, [(visible value, hidden value), ...],
+    {(row, col) of a block's top-left: (rows, cols)})."""
     rows = [list(r) for r in vals]
-    hidden = []
+    hidden, merges = [], {}
     for r, row in enumerate(rows, 1):
         for c, v in enumerate(row, 1):
             if v is None or v == "":
@@ -2451,13 +2634,15 @@ def _drop_values_hidden_by_merges(ws, vals):
             cell = ws.Cells(r, c)
             if cell.MergeCells:
                 area = cell.MergeArea
-                if area.Row != r or area.Column != c:
+                if area.Row == r and area.Column == c:
+                    merges[(r, c)] = (area.Rows.Count, area.Columns.Count)
+                else:
                     top = rows[area.Row - 1][area.Column - 1] if area.Row <= len(rows) else None
                     pair = (clean(top) or "(blank)", clean(v))
                     if pair not in hidden:
                         hidden.append(pair)
                     row[c - 1] = None
-    return rows, hidden
+    return rows, hidden, merges
 
 
 # ---- DOE QA script hand-off --------------------------------------------------
