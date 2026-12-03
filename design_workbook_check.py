@@ -1880,8 +1880,9 @@ WDATA_W_DROP_RE = re.compile(r"(?<![A-Za-z0-9])W\d+(?![0-9])", re.I)
 
 
 def check_drop_numbers(g, rep):
-    """Every AP row's Faceplate ID and Patch Panel should end with W1 and share
-    the same drop number (warnings, grouped)."""
+    """Every AP row's Faceplate ID and Patch Panel should end with W1 (one warning
+    line per row - they share the drop number, so both are usually wrong
+    together) and must have the same drop number (error)."""
     T = "Wireless_Design_Data"
     cols = [(c, g.text(WDATA_HEADER_ROW, c) or default) for c, default in (
         (_wdata_col(g, WDATA_FACEPLATE_COL, "faceplate"), "Faceplate ID"),
@@ -1891,7 +1892,7 @@ def check_drop_numbers(g, rep):
                     "not checked." % (WDATA_HEADER_ROW, WDATA_DROP_SUFFIX))
         return
     suffix = re.compile(r"[\s\-_]%s$" % re.escape(WDATA_DROP_SUFFIX), re.I)
-    wrong, blank, differ = OrderedDict(), OrderedDict(), []
+    wrong, blank, differ = [], OrderedDict(), []
     for r in range(WDATA_FIRST_ROW, g.nrows + 1):
         if not any(g.text(r, col(c)) for c in (WDATA_MODEL_COL, WDATA_PORT_COL, WDATA_X_COL)):
             continue                                    # not an AP row
@@ -1901,15 +1902,15 @@ def check_drop_numbers(g, rep):
             vals.append(v)
             if not v:
                 blank.setdefault(name, []).append(r)
-            elif not suffix.search(v) and not WDATA_W_DROP_RE.search(v):
-                wrong.setdefault(name, []).append((r, v))
+        if any(v and not suffix.search(v) and not WDATA_W_DROP_RE.search(v) for v in vals):
+            wrong.append((r, " / ".join(v or "blank" for v in vals)))
         if len(vals) == 2 and all(vals) and _drop_id(vals[0]) and _drop_id(vals[1]) \
                 and _drop_id(vals[0]) != _drop_id(vals[1]):
             differ.append((r, vals[0], vals[1]))
-    for name, items in wrong.items():
+    if wrong:
         rep.warn(T, "%s does not end with %s on %d row(s) - check whether the %s label is missing:\n%s"
-                 % (name, WDATA_DROP_SUFFIX, len(items), WDATA_DROP_SUFFIX,
-                                       "\n".join("          row %d: %s" % (r, v) for r, v in items)))
+                 % (" / ".join(n for _, n in cols), WDATA_DROP_SUFFIX, len(wrong), WDATA_DROP_SUFFIX,
+                    "\n".join("          row %d: %s" % (r, v) for r, v in wrong)))
     # the same drop number twice in one room (D002 and D002-W1, or W002 and D002)
     dc, dname = cols[0]                        # Faceplate ID (Patch Panel if that's all there is)
     used = OrderedDict()                       # (room, D###) -> [(row, label)]
@@ -1925,7 +1926,7 @@ def check_drop_numbers(g, rep):
                       "          room %s %s: %s" % (room, drop, ", ".join("row %d '%s'" % rv for rv in rows))
                       for (room, drop), rows in dups)))
     if differ:
-        rep.warn(T, "%s and %s have different drop numbers on %d row(s):\n%s"
+        rep.error(T, "%s and %s have different drop numbers on %d row(s):\n%s"
                  % (cols[0][1], cols[1][1], len(differ),
                     "\n".join("          row %d: %s / %s" % d for d in differ)))
     for name, rows in blank.items():
