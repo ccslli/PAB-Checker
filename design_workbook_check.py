@@ -2237,9 +2237,8 @@ def _video_items(g):
 def check_video(g, notes, drop, rep, covered):
     T = "Video Servers & Consoles"
     ipdvs = [e for e in notes["entries"] if e["section"] == "IPDVS" and not e.get("skip")]
-    if not ipdvs:
-        rep.error(T, "Notes has no usable IPDVS section to compare against.")
     items = _video_items(g)
+    filled = sum(1 for _, _, x, port, _, _ in items if x is not None or port is not None)
     matched = set()
     for label, where, x, port, raw, pat in items:
         cands = [e for e in ipdvs if re.search(pat, e["component"].lower())]
@@ -2268,6 +2267,7 @@ def check_video(g, notes, drop, rep, covered):
         if id(e) not in matched and re.search(VIDEO_TAB_COMPONENTS, e["component"], re.I):
             rep.warn(T, "Notes IPDVS component '%s' (X%s port %s) was not matched to any cell on this tab."
                      % (e["component"], e["x"], e["port"]))
+    return filled
 
 
 # =============================================================================
@@ -2315,8 +2315,9 @@ def run_checks(grids):
     if grids.get("pos"):
         guard(name["pos"], check_pos, grids["pos"], notes, drop, rep)
     covered = set()                    # IPDVS ports accounted for on the video / camera tabs
+    video_filled = camera_rows = 0
     if grids.get("video"):
-        guard(name["video"], check_video, grids["video"], notes, drop, rep, covered)
+        video_filled = guard(name["video"], check_video, grids["video"], notes, drop, rep, covered) or 0
     camera_table = False
     for k in SWITCH_TABLE_SHEETS:
         if grids.get(k):
@@ -2324,10 +2325,24 @@ def run_checks(grids):
                           k == "camera")
             if k == "camera":
                 camera_table = found is not None
+                camera_rows = found or 0
                 if not camera_table:
                     rep.warn(name[k], "No 'Switch Name' / 'Switch Port' header found in the first %d rows."
                              % SWITCH_TABLE_HEADER_ROWS)
-    if camera_table and have_drop:
+    # IOT_IPDVS ports on access switches, but no IPDVS information anywhere
+    notes_ipdvs = any(e["section"] == "IPDVS" and not e.get("skip") for e in notes["entries"])
+    no_info = have_drop and not (notes_ipdvs or video_filled or camera_rows)
+    if no_info:
+        ports = ["%s port %d (row %d)" % (h, port, x["row"]) for h, d in drop["devices"].items()
+                 if d["x"] is not None and d["x"] not in CORE_X_NUMBERS
+                 for port, rows in sorted(d["ports"].items()) for x in rows[:1]
+                 if norm(DROP_IPDVS_LABEL) in norm(x["k"])]
+        if ports:
+            rep.error(name["video"], "Drop_List has %d %s port(s) on access switches, but there is no IPDVS "
+                                     "information in Notes, %s or %s:\n%s"
+                      % (len(ports), DROP_IPDVS_LABEL, name["video"], name["camera"],
+                         "\n".join("          " + p_ for p_ in ports)))
+    elif camera_table and have_drop:
         guard(name["camera"], check_ipdvs_coverage, name["camera"], notes, drop, covered, rep)
     return rep, {"notes": notes, "diagram": diagram, "drop": drop, "wdata": wdata}
 
