@@ -168,7 +168,12 @@ WDATA_ADDRESS_COL = "R"          # address, row 5 down: must not be blank or an 
 # tab that ends in a state + ZIP is checked (usually row 7 / column R), so the
 # cell's position doesn't matter.
 WDATA_CITY_STATE_ZIP_RE = re.compile(r"[A-Za-z][A-Za-z .'\-]*?\s*,\s*[A-Za-z]{2}\.?\s*\d{5}(?:-\d{4})?\s*$")
-WDATA_STATE_ZIP_TAIL_RE = re.compile(r"[A-Za-z].*\b[A-Z]{2}\.?\s*\d{5}(?:-\d{4})?\s*$")
+# Cells that look like a city / state / zip attempt: ending in a state + ZIP,
+# in the site's state (NY) with or without a ZIP, or in ", ZIP".
+WDATA_ADDRESS_STATES = ["NY"]
+WDATA_STATE_ZIP_TAIL_RE = re.compile(
+    r"[A-Za-z].*(?:\b[A-Z]{2}\.?\s*\d{5}(?:-\d{4})?|,\s*\d{5}(?:-\d{4})?"
+    r"|(?<![A-Za-z0-9_])(?:%s)\.?)\s*$" % "|".join(WDATA_ADDRESS_STATES), re.I)
 # Faceplate ID and Patch Panel (e.g. G296B-D002-W1 / 244-D002-W1) should both end
 # with W1 (the W1 label; "-W1" or " W1"), and normally carry the same drop number
 # (D002).  Anything else is a warning to go and check.  The columns are found by
@@ -1858,8 +1863,10 @@ def check_addresses(g, rep):
 
 
 def check_city_state_zip(g, rep):
-    """Any cell ending in a state + ZIP ('... Brooklyn NY 11245') must have a comma
-    between the city and the state.  Each wrong value is listed once."""
+    """Every cell that looks like a city / state / zip ('Brooklyn NY 11245',
+    'New York, NY', 'New York / NY 11216') must read 'City, ST 12345' - a comma
+    between the city and state, and a ZIP.  Each wrong value is listed once;
+    nothing found at all is an error too."""
     T = "Wireless_Design_Data"
     found, bad = 0, OrderedDict()                 # value -> [cells]
     for r in range(1, g.nrows + 1):
@@ -1870,11 +1877,10 @@ def check_city_state_zip(g, rep):
             if not WDATA_CITY_STATE_ZIP_RE.search(t):
                 bad.setdefault(t, []).append(a1(r, c))
     if bad:
-        rep.error(T, "Address is not in the 'City, ST ZIP' format (needs a comma between the city and "
-                     "the state, e.g. 'Brooklyn, NY 11245'):\n%s"
+        rep.error(T, "Address is not in the 'City, State Zip Code' format:\n%s"
                   % "\n".join("          %s: '%s'" % (_cells_text(cells), v) for v, cells in bad.items()))
     elif not found:
-        rep.warn(T, 'Incorrect or no "City, State Zip Code" found.')
+        rep.error(T, "Address is not in the 'City, State Zip Code' format - none found on the tab.")
 
 
 def _cells_text(cells):
