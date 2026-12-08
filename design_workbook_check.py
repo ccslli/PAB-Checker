@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import traceback
 
 try:                                    # Windows + Excel; also imported by pab_checker_gui.py
@@ -2405,6 +2406,81 @@ def _sheet_key(n):
     return re.sub(r"[^a-z0-9]", "", n.lower().replace("&", "and"))
 
 
+# ---- Excel busy: wait instead of failing -------------------------------------
+# Excel turns calls away while it's busy - recalculating, saving / AutoSave, a
+# message box open, a cell being edited: "Call was rejected by callee" (and two
+# relatives).  Every call made through a Patient waits and tries again instead.
+EXCEL_BUSY = (-2147418111, -2147417846, -2147417856)
+BUSY_WAIT_SECONDS = 120
+BUSY_HINT_SECONDS = 5
+
+
+class ExcelBusy(Exception):
+    pass
+
+
+def _retry(fn, seconds=BUSY_WAIT_SECONDS):
+    start, hinted = time.time(), False
+    while True:
+        try:
+            return fn()
+        except Exception as exc:
+            if getattr(exc, "hresult", None) not in EXCEL_BUSY:
+                raise
+            waited = time.time() - start
+            if waited > seconds:
+                raise ExcelBusy("Excel stayed busy for %d seconds and didn't answer. Close any message box in "
+                                "Excel, press Enter or Esc if a cell is being edited, then run the check again."
+                                % waited) from None
+            if not hinted and waited > BUSY_HINT_SECONDS:
+                hinted = True
+                print("  Waiting for Excel... if it has a message box open, or a cell is being edited, "
+                      "close the box or press Enter / Esc in Excel.")
+            time.sleep(0.25)
+
+
+def _unwrap(v):
+    return object.__getattribute__(v, "_o") if isinstance(v, Patient) else v
+
+
+def _wrap(v):
+    if isinstance(v, Patient):
+        return v
+    if hasattr(v, "_oleobj_") or (callable(v) and not isinstance(v, type)):
+        return Patient(v)
+    return v
+
+
+class Patient:
+    """An Excel object whose every property read / write and method call waits
+    while Excel is busy (see EXCEL_BUSY)."""
+    __slots__ = ("_o",)
+
+    def __init__(self, obj):
+        object.__setattr__(self, "_o", _unwrap(obj))
+
+    def __getattr__(self, name):
+        o = object.__getattribute__(self, "_o")
+        return _wrap(_retry(lambda: getattr(o, name)))
+
+    def __setattr__(self, name, value):
+        o = object.__getattribute__(self, "_o")
+        _retry(lambda: setattr(o, name, _unwrap(value)))
+
+    def __call__(self, *args, **kwargs):
+        o = object.__getattribute__(self, "_o")
+        args = [_unwrap(a) for a in args]
+        kwargs = {k: _unwrap(v) for k, v in kwargs.items()}
+        return _wrap(_retry(lambda: o(*args, **kwargs)))
+
+    def __iter__(self):
+        """A collection (wb.Worksheets ...): item by item, each one patiently."""
+        o = object.__getattribute__(self, "_o")
+        n = _retry(lambda: o.Count)
+        for i in range(1, n + 1):
+            yield _wrap(_retry(lambda i=i: o.Item(i)))
+
+
 def _excel_com():
     try:
         import win32com.client
@@ -2678,24 +2754,45 @@ def _drop_values_hidden_by_merges(ws, vals):
     hold old values (e.g. a previous hostname).  Blank those so only what is
     visible in Excel gets checked.
     Returns (cleaned rows, [(visible value, hidden value), ...],
-    {(row, col) of a block's top-left: (rows, cols)})."""
+    {(row, col) of a block's top-left: (rows, cols)}).
+    Few Excel calls: a row with no merged cells costs one call, and a merged block
+    is asked about once (its other cells are then known without asking)."""
     rows = [list(r) for r in vals]
     hidden, merges = [], {}
+    width = max((len(r) for r in rows), default=0)
+    block_of = {}                         # (row, col) inside a known merged block -> (top, left)
     for r, row in enumerate(rows, 1):
+        if not any(v is not None and v != "" for v in row):
+            continue
+        if not any((r, c) in block_of for c in range(1, width + 1)):
+            try:
+                if ws.Range(ws.Cells(r, 1), ws.Cells(r, width)).MergeCells is False:
+                    continue              # nothing merged on this row
+            except Exception:
+                pass
         for c, v in enumerate(row, 1):
             if v is None or v == "":
                 continue
-            cell = ws.Cells(r, c)
-            if cell.MergeCells:
+            top_left = block_of.get((r, c))
+            if top_left is None:
+                cell = ws.Cells(r, c)
+                if not cell.MergeCells:
+                    continue
                 area = cell.MergeArea
-                if area.Row == r and area.Column == c:
-                    merges[(r, c)] = (area.Rows.Count, area.Columns.Count)
-                else:
-                    top = rows[area.Row - 1][area.Column - 1] if area.Row <= len(rows) else None
-                    pair = (clean(top) or "(blank)", clean(v))
-                    if pair not in hidden:
-                        hidden.append(pair)
-                    row[c - 1] = None
+                ar, ac, nr, nc = area.Row, area.Column, area.Rows.Count, area.Columns.Count
+                for rr in range(ar, ar + nr):
+                    for cc in range(ac, ac + nc):
+                        block_of[(rr, cc)] = (ar, ac)
+                if (ar, ac) not in merges:
+                    merges[(ar, ac)] = (nr, nc)
+                top_left = (ar, ac)
+            ar, ac = top_left
+            if (ar, ac) != (r, c):                # a hidden cell of the block - blank it
+                top = rows[ar - 1][ac - 1] if ar <= len(rows) and ac <= len(rows[ar - 1]) else None
+                pair = (clean(top) or "(blank)", clean(v))
+                if pair not in hidden:
+                    hidden.append(pair)
+                row[c - 1] = None
     return rows, hidden, merges
 
 
@@ -3044,6 +3141,7 @@ def check_workbook_report(wb, progress=None, fix_wireless=None):
     """Optionally fix Wireless_Design_Data column A, then read the workbook and
     run every check -> Report (the fix's result is printed at the bottom).
     fix_wireless=None uses the saved setting."""
+    wb = Patient(wb)                     # every Excel call waits while Excel is busy
     if fix_wireless is None:
         fix_wireless = wireless_fix_enabled()
     fix_lines = None
