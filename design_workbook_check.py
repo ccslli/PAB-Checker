@@ -1978,7 +1978,8 @@ def check_drop_numbers(g, rep):
     if dups:
         rep.error(T, "%d drop number(s) are used more than once in the same room (%s):\n%s"
                   % (len(dups), dname, "\n".join(
-                      "          room %s %s: %s" % (room, drop, ", ".join("row %d '%s'" % rv for rv in rows))
+                      "          room %s %s:\n%s" % (room, drop, "\n".join("              row %d '%s'" % rv
+                                                                         for rv in rows))
                       for (room, drop), rows in dups)))
     if differ:
         rep.error(T, "%s and %s have different drop numbers on %d row(s):\n%s"
