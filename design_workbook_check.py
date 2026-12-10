@@ -164,6 +164,10 @@ WDATA_PORT_COL = "G"
 WDATA_X_COL = "H"
 WDATA_MODEL_COL = "L"
 WDATA_ADDRESS_COL = "R"          # address, row 5 down: must not be blank or an Excel error
+# Columns normally left blank at this stage (row 5 down) - a warning, since they
+# are sometimes filled for a special situation.  (row-4 header words, column
+# used when the header isn't found)
+WDATA_BLANK_COLS = [("apsernum", "J"), ("ethernet", "K"), ("notes", "S")]
 # "City, ST ZIP" in the address: a comma between city and state is all that's
 # required - extra spaces are fine ("Brooklyn ,  NY 11245").  Every cell on the
 # tab that ends in a state + ZIP is checked (usually row 7 / column R), so the
@@ -1828,6 +1832,7 @@ def check_wireless_data(g, drop, rep):
     check_drop_numbers(g, rep)
     check_addresses(g, rep)
     check_city_state_zip(g, rep)
+    check_blank_columns(g, rep)
     rep.note(T, "AP model counts: %s." % (", ".join("%s = %d" % (labels[k], v) for k, v in counts.items()) or "none"))
     return {"counts": counts, "labels": labels}
 
@@ -1903,6 +1908,19 @@ def _cells_text(cells):
             out.append([m.group(1), int(m.group(2)), int(m.group(2))])
     shown = ["%s%d" % (c, a) if a == b else "%s%d-%s%d" % (c, a, c, b) for c, a, b in out]
     return ", ".join(shown[:6]) + (" + %d more" % (len(shown) - 6) if len(shown) > 6 else "")
+
+
+def check_blank_columns(g, rep):
+    """AP SER NUM / ETHERNET / Notes should be empty from row 5 down (warning)."""
+    T = "Wireless_Design_Data"
+    for words, fallback in WDATA_BLANK_COLS:
+        c = _wdata_col(g, None, words) or col(fallback)
+        filled = [(r, g.text(r, c)) for r in range(WDATA_FIRST_ROW, g.nrows + 1) if g.text(r, c)]
+        if filled:
+            rep.warn(T, "%s (column %s) is normally blank at this stage but is filled in on %d row(s):\n%s"
+                     % (g.text(WDATA_HEADER_ROW, c) or words, col_letter(c), len(filled),
+                        "\n".join("          row %d: %s" % rv for rv in filled[:20])
+                        + ("\n          ... and %d more" % (len(filled) - 20) if len(filled) > 20 else "")))
 
 
 def _wdata_col(g, fixed, words):
