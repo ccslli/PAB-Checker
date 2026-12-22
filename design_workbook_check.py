@@ -154,6 +154,9 @@ CORE_X_NUMBERS = (0, 1)
 # column ("Installed New", "Reconfigured and Reused", "Installed EOL", or the
 # writer's own remarks) is ignored.
 # Part numbers that must have nothing in D or E
+# Notes locations that are not network closets and are never on this tab - their
+# switches are left out of every count here.  Matched on the start of the name.
+WIRED_SKIP_LOCATIONS = ["LAB"]
 WIRED_MUST_BE_BLANK = ["C1161X-8P", "MS130-24X-HW", "7X02TVVU00", "F1DC108V"]
 
 # ---- Wireless_Design_Data ---------------------------------------------------
@@ -1495,7 +1498,9 @@ def map_room_loose(room_text, locs):
 
 def check_wired(g, notes, diagram, drop, rep):
     T = "Wired_Equipment_List"
-    locs = notes["locs"]
+    # labs aren't on this tab - only network closets
+    locs = OrderedDict((n, L) for n, L in notes["locs"].items()
+                       if not any(norm(n).startswith(norm(p)) for p in WIRED_SKIP_LOCATIONS))
     dc, ec = col(WIRED_QTY_COLS[0]), col(WIRED_QTY_COLS[1])
     rows, last_room, last_closet = [], "", ""
     for r in range(WIRED_FIRST_ROW, g.nrows + 1):
@@ -1591,7 +1596,7 @@ def check_wired(g, notes, diagram, drop, rep):
     else:
         mdf_rows = rows
 
-    all_new = list(notes["new_hosts"].values())
+    all_new = [s for s in notes["new_hosts"].values() if s["loc"] in locs]
     total_access = sum(1 for s in all_new if is_access(s))
     if drop.get("uplinks") is not None:          # Drop_List X1 uplinks are the reference
         total_access = len(drop["uplinks"])
@@ -1656,7 +1661,7 @@ def check_wired(g, notes, diagram, drop, rep):
                              why, misplaced(("c9300x", "c9300x_x0"), name),
                              no_room(("c9300x", "c9300x_x0"), name if not lr else None)))
     diag_model = sum(1 for h, lst in diagram["hosts"].items() if lst[0]["model"].startswith(ACCESS_MODEL))
-    notes_model_all = sum(1 for s in all_new if s["model"].startswith(ACCESS_MODEL))
+    notes_model_all = sum(1 for s in notes["new_hosts"].values() if s["model"].startswith(ACCESS_MODEL))
     if diagram["hosts"] and diag_model != notes_model_all:
         rep.error(T, "%s hostnames: Notes has **%d**, Network_Diagram has **%d**."
                   % (ACCESS_MODEL, notes_model_all, diag_model))
